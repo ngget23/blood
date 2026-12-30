@@ -146,6 +146,7 @@ priv fn lsp_read_std_decls(lib: QueryStd) -> Option<Vec<LspStdDecl>> needs { std
             out.push(LspStdDecl { display, sig, members })
         }
     }
+    // cache-key: order-independent: `out` is a lookup list and never reaches the digest above
     out.sort_by({ a, b => std.text.cmp(a.display, b.display) })
     .Some(out)
 }
@@ -190,7 +191,7 @@ priv fn lsp_decl_named(be: LspBackend, rel: str, display: str) -> Option<LspDecl
     }
     for d in be.defs {
         if d.display != display || d.is_upstream_std || (d.is_private && d.path != rel) { continue }
-        return .Some(LspDeclView { display: d.display.clone(), sig: d.sig.clone(), members: d.members.clone() })
+        return .Some(LspDeclView { display: d.display.clone(), sig: d.sig.clone(), members: be.members.get_cloned(d.def_index) ?? [] })
     }
     .None
 }

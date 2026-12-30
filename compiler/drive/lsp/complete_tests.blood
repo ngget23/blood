@@ -1,22 +1,66 @@
 /// Completion, find references and rename through the `blood lsp` backend.
 namespace blood.drive;
 
-priv const LC_SHOP: str = "namespace shop.item;\n\npub struct Item {\n    pub name: str\n    pub count: u64\n    priv secret: u64\n}\n\npub enum Size { Small, Large { cm: u64 } }\n\npub fn Item.new(name: str) -> Item { Item { name, count: 1, secret: 0 } }\npub fn Item.label(i: Item) -> str { i.name.clone() }\npub fn Item.next(i: Item) -> Option<Item> { .Some(i.clone()) }\npub fn all() -> Vec<Item> { [] }\npriv fn hidden() -> u64 { 0 }\n"
+/// Enough of `std` for the workspace below to resolve and check.
+priv const LC_STD: str = """
+namespace std
+/// Optional value.
+pub enum Option<T> { Some { value: T }, None }
+/// A list with no storage.
+pub struct Vec<T> { pub count: u64 }
+pub fn Vec.first<T>(v: Vec<T>) -> Option<T> { Option<T>.None }
+pub fn Vec.size<T>(v: Vec<T>) -> u64 { v.count }
+pub fn Vec.empty<T>() -> Vec<T> { Vec<T> { count: 0 } }
+pub struct Clock { pub now: u64 }
+priv fn secret() -> u64 { 0 }
+"""
 
-priv const LC_MAIN: str = "namespace shop.main;\n\npub fn total(amount: u64) -> u64 {\n    let made = shop.item.Item.new(\"a\")\n    amount + made.count\n}\n"
+priv const LC_SHOP: str = """
+namespace shop.item
+
+pub struct Item {
+    pub name: u64
+    pub count: u64
+    priv secret: u64
+}
+
+pub enum Size { Small, Large { cm: u64 } }
+
+pub fn Item.new(name: u64) -> Item { Item { name, count: 1, secret: 0 } }
+pub fn Item.label(i: Item) -> u64 { i.name + i.secret }
+pub fn Item.next(i: Item) -> Option<Item> { Option<Item>.None }
+pub fn all() -> Vec<Item> { Vec<Item> { count: hidden() } }
+priv fn hidden() -> u64 { 0 }
+"""
+
+priv const LC_MAIN: str = "namespace shop.main;\n\npub fn total(amount: u64) -> u64 {\n    let made = shop.item.Item.new(7)\n    amount + made.count\n}\n"
 
 /// A backend that has indexed the two files above under `dir`, and the URI of the second.
-priv fn lc_open(dir: str) -> (LspBackend, str) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.os.Errno, blood.emit.EmitFault, blood.lsp.UriError } {
+priv fn lc_open(dir: str) -> (LspBackend, str) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.os.Errno, blood.emit.EmitFault, blood.lsp.UriError, blood.drive_core.IoFailed, blood.drive_core.Corrupt, blood.Unsupported, NotFound } {
+    let lib = "$dir/lib"
+    std.os.mkdir_all("$lib/std")?
+    lt_put("$lib/workspace.blood", "Workspace { members: [\"std\"] }\n")?
+    lt_put("$lib/std/package.blood", "Package { name: \"std\", trust: .Std }\n")?
+    lt_put("$lib/std/lib.blood", LC_STD)?
+    let disk = blood.drive_core.system_disk()
+    let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 5, b: 11, c: 17, d: 23 }, "")?
+    let sysroot = "$dir/sysroot"
+    let built = build_query_std_in(mut disk, lib, sysroot, CliEnv { branch: "main", fmt: .Compact, identity: id.clone() })?
+    assert built.code == 0u8
+
     let root = "$dir/proj"
     std.os.mkdir_all("$root/src")?
     lt_put("$root/package.blood", "Package { name: \"shop\" }\n")?
     lt_put("$root/src/item.blood", LC_SHOP)?
     lt_put("$root/src/main.blood", LC_MAIN)?
     let uri = blood.lsp.path_to_uri("$root/src/main.blood")?
-    let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+    let be = lsp_backend_new(LspBackendConfig { std_store: .Some(sysroot), identity: id })
     let root_uri = blood.lsp.path_to_uri(root)?
     let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf8 })
-    let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1i64, LC_MAIN.clone()) })
+    let opened = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1i64, LC_MAIN.clone()) })
+    // Without an index every answer below is empty, so a fixture that does not check is a failure here.
+    assert lt_diags_for(opened, uri) is .Some((_, diags)) && diags.len() == 0u64
+    assert be.has_indexed
     (move be, uri)
 }
 
@@ -35,13 +79,13 @@ priv fn lc_labels(mut be: LspBackend, uri: str, src: str) -> Vec<str> needs { st
     [i.label.clone() for i in lc_items(mut be, uri, src)]
 }
 
-priv fn lc_in_fn(line: str) -> str { "namespace shop.main;\n\npub fn total(amount: u64) -> u64 {\n    let made = shop.item.Item.new(\"a\")\n    $line\n}\n" }
+priv fn lc_in_fn(line: str) -> str { "namespace shop.main;\n\npub fn total(amount: u64) -> u64 {\n    let made = shop.item.Item.new(7)\n    $line\n}\n" }
 
 test "lsp completion: paths, scope and keywords" {
     if std.os.target_os() > 1u8 { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-complete")?
-        defer { std.os.remove_all(dir) ?? () }
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
         let (be, uri) = lc_open(dir)?
         defer lsp_backend_close(mut be)
         let ns = lc_labels(mut be, uri, lc_in_fn("shop.item.^"))
@@ -64,7 +108,7 @@ test "lsp completion: fields and methods follow the receiver's type" {
     if std.os.target_os() > 1u8 { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-complete")?
-        defer { std.os.remove_all(dir) ?? () }
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
         let (be, uri) = lc_open(dir)?
         defer lsp_backend_close(mut be)
         let made = lc_labels(mut be, uri, lc_in_fn("made.^"))
@@ -74,8 +118,26 @@ test "lsp completion: fields and methods follow the receiver's type" {
         assert lc_labels(mut be, uri, lc_in_fn("if made.next() is .Some(x) { x.^ }")) == made
         assert lc_labels(mut be, uri, lc_in_fn("for x in shop.item.all() { x.^ }")) == made
         assert lc_labels(mut be, uri, lc_in_fn("let s = \"is $${made.^}\"")) == made
+        // `std` types: a field, then the functions whose first parameter is the type.
+        assert lc_labels(mut be, uri, lc_in_fn("shop.item.all().^")) == ["count", "first", "size"]
+        assert lc_labels(mut be, uri, lc_in_fn("let f = shop.item.all().first() ?? made\n    f.^")) == made
         // An unknown type gets nothing rather than a guess.
         assert lc_labels(mut be, uri, lc_in_fn("nothing_like_it().^")).len() == 0u64
+    }
+}
+
+test "lsp completion: std names, by full path and through the prelude" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-complete")?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let (be, uri) = lc_open(dir)?
+        defer lsp_backend_close(mut be)
+        assert lc_labels(mut be, uri, lc_in_fn("std.^")) == ["Clock", "Option", "Vec"]
+        assert lc_labels(mut be, uri, lc_in_fn("std.Vec.^")) == ["empty", "first", "size"]
+        assert lc_labels(mut be, uri, lc_in_fn("Option.^")) == ["None", "Some"]
+        let bare = lc_items(mut be, uri, lc_in_fn("Opt^"))
+        assert bare.len() == 1u64 && bare[0].label == "Option" && bare[0].kind == blood.lsp.COMPLETION_ENUM
     }
 }
 
@@ -83,15 +145,18 @@ test "lsp completion: works while the rest of the file is broken, and not in str
     if std.os.target_os() > 1u8 { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-complete")?
-        defer { std.os.remove_all(dir) ?? () }
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
         let (be, uri) = lc_open(dir)?
         defer lsp_backend_close(mut be)
-        let head = "namespace shop.main;\n\npub fn total(amount: u64) -> u64 {\n    let made = shop.item.Item.new(\"a\")\n"
+        let head = "namespace shop.main;\n\npub fn total(amount: u64) -> u64 {\n    let made = shop.item.Item.new(7)\n"
         let want = ["count", "name", "label", "next"]
         assert lc_labels(mut be, uri, "$head    if made.^") == want
         assert lc_labels(mut be, uri, "$head    amount + (made.^\n}\n\npub fn ( {\n") == want
         assert lc_labels(mut be, uri, lc_in_fn("let s = \"made.^\"")).len() == 0u64
         assert lc_labels(mut be, uri, lc_in_fn("// made.^")).len() == 0u64
+        // `$name` in a string is code; what follows its name is text again.
+        assert lc_labels(mut be, uri, lc_in_fn("let s = \"is $$mad^\"")) == ["made"]
+        assert lc_labels(mut be, uri, lc_in_fn("let s = \"is $$made.^\"")).len() == 0u64
         assert lc_labels(mut be, uri, lc_in_fn("for i in 0..^ { }")).contains("amount")
         assert lc_labels(mut be, uri, lc_in_fn("1^")).len() == 0u64
         // The edit replaces the part of the word before the cursor.
@@ -119,7 +184,7 @@ test "lsp references: locals in one file, definitions across the workspace" {
     if std.os.target_os() > 1u8 { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-complete")?
-        defer { std.os.remove_all(dir) ?? () }
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
         let (be, uri) = lc_open(dir)?
         defer lsp_backend_close(mut be)
         let amount = lt_find_byte(LC_MAIN, "amount")
@@ -157,11 +222,13 @@ test "lsp rename: a local and all its uses, and nothing when that would change m
     if std.os.target_os() > 1u8 { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-complete")?
-        defer { std.os.remove_all(dir) ?? () }
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
         let (be, uri) = lc_open(dir)?
         defer lsp_backend_close(mut be)
         assert lc_renamed(mut be, uri, "fn f(a^b: u64) -> str { let c = ab; \"$$ab $${ab + c}\" }\n", "n")
             == "fn f(n: u64) -> str { let c = n; \"$$n $${n + c}\" }\n"
+        // The same rename, started from inside the string.
+        assert lc_renamed(mut be, uri, "fn f(ab: u64) -> str { \"$$a^b\" }\n", "n") == "fn f(n: u64) -> str { \"$$n\" }\n"
         // An inner name that shadows the renamed one keeps its own uses.
         assert lc_renamed(mut be, uri, "fn f(a^b: u64) -> u64 { let x = ab; { let ab = 2u64; ab + x } }\n", "n")
             == "fn f(n: u64) -> u64 { let x = n; { let ab = 2u64; ab + x } }\n"

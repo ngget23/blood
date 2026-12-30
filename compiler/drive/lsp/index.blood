@@ -806,6 +806,7 @@ priv fn lsp_index_from_read(
     k2_need_impl_target_names(mut read, kept_rows)
 
     let defs: Vec<LspDefInfo> = Vec.with_capacity(kept_rows.len())
+    let members: Map<u64, Vec<LspMember>> = Map.new()
     let defs_by_path: Map<str, Vec<u64>> = Map.new()
     let expr_targets_by_def: Map<u64, Map<u32, u64>> = Map.new()
     let idx_defs_by_rel: Map<str, Vec<blood.lsp.IndexedDef>> = Map.new()
@@ -819,13 +820,15 @@ priv fn lsp_index_from_read(
         let rel = cli_path_key(d.path)
         let is_up = upstream_pkgs.contains_str(d.name.pkg)
         let is_open = !is_up && uri_by_rel.contains_str(rel)
-        let members: Vec<LspMember> = []
         let (sig, doc_text): (str, str) = if d.loaded {
             let source = k2_def_source(read, d)
             let sig = extract_def_sig_with_scratch(
                 source, d.display, d.tag, k2_impl_target(read, d), mut sig_scratch,
             )
-            if lsp_tag_has_members(d.tag) { members = lsp_members_of(source) }
+            if lsp_tag_has_members(d.tag) {
+                let found = lsp_members_of(source)
+                if !found.is_empty() { members.insert(out_idx, found) }
+            }
             (sig, d.sidecar.docs.clone())
         } else {
             (d.display.clone(), "")
@@ -930,7 +933,6 @@ priv fn lsp_index_from_read(
             parent_def_index: .None,
             container_name: container,
             is_private: d.private,
-            members: move members,
         })
     }
 
@@ -983,6 +985,7 @@ priv fn lsp_index_from_read(
     be.defs = defs
     be.defs_by_path = defs_by_path
     be.expr_targets = expr_targets_by_def
+    be.members = members
     be.uses = uses
     be.types = type_resolver
     be.snapshots = next_snapshots

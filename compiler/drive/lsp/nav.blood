@@ -921,7 +921,10 @@ priv fn lsp_nav_walk_expr(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str,
         .Lit { .. } | .Pinned { .. } | .ImplicitVariant { .. } => ()
         .Path { name } => {
             if lsp_nav_lookup_local(ctx, name) is .Some(def_sp) {
-                let use_sp = blood.lsp.ByteSpan.new(expr.span.lo.to_u64(), expr.span.hi.to_u64())
+                // The hole `$name` in a string spans its `$`, which is not part of the name.
+                let lo = expr.span.lo.to_u64()
+                if lo < ctx.raw.len() && ctx.raw[lo] == '$' { lo += 1 }
+                let use_sp = blood.lsp.ByteSpan.new(lo, expr.span.hi.to_u64())
                 if use_sp.len() > 0u64 {
                     ctx.out.push(LspNavSpan { span: use_sp, target: .Local { span: def_sp } })
                 }

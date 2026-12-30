@@ -134,3 +134,10 @@ The server publishes diagnostics and advertises document sync (open, close, save
 completion, hover, go-to-definition, references, rename (local variables and parameters only),
 document symbols, workspace symbols, and folding ranges. Formatting (`vim.lsp.buf.format()`) is not
 supported yet.
+
+- Rename refuses anything but a local variable or parameter, because a use it missed would break the
+  program.
+- References covers names in the whole workspace, but `value.method()` calls only in open files.
+- Completion after a dot stays empty when the type is unknown. If you open a project whose code has a
+  syntax error or an unknown name, your own names and types are missing until the code has been valid
+  once.

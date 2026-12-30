@@ -69,6 +69,7 @@ priv fn lsp_clear_index(mut be: LspBackend) {
     be.defs = []
     be.defs_by_path = Map.new()
     be.expr_targets = Map.new()
+    be.members = Map.new()
     be.uses = []
     be.types = LspTypeResolver {}
     be.snapshots = blood.lsp.SnapshotStore.new()
