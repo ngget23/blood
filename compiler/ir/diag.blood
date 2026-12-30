@@ -450,6 +450,7 @@ pub fn diag_fix(d: Diag) -> str {
         }
         Code.DbgInExternal => fix_unless_site(d, "external dependencies may not call `dbg` or `std.dbg`: remove the debug call, or declare `needs { std.Log }` and log through `std.Log` instead")
         Code.UndeclaredDep => fix_unless_site(d, "add `Dep { name: \"...\" }` to `deps` (or `test_deps` for tests) in `package.blood`; include `source` and `caps` for external deps, and remove any prior `Grant` when promoting a transitive dep")
+        Code.EmbedFile => fix_unless_site(d, "`std.embed` could not take this file: pass a string literal naming a regular file of the package, relative to the folder of `package.blood`")
     }
 }
 

@@ -844,13 +844,14 @@ priv fn expect_count_substr(hay: str, needle: str) -> u64 {
     count
 }
 
-/// Verify that `text` (just read from `rel`) matches the digest captured for `rel` when the
+/// Verify that `text` (just read from `rel`) and the files it `embeds` match the digest captured for `rel` when the
 /// executed workspace snapshot was admitted. Fails closed when no snapshot is available, when
 /// `rel` is absent from it, or when the file changed on disk during the test run.
 pub fn expect_check_sealed_digest(
     sealed_files: Option<Map<str, blood_core.ContentDigest>>,
     rel: str,
     text: str,
+    embeds: Vec<blood.EmbedFile> = [],
 ) -> Result<(), str> {
     let Option.Some(pinned) = sealed_files else {
         return Result.Err("no captured source snapshot available to verify against")
@@ -858,7 +859,7 @@ pub fn expect_check_sealed_digest(
     let Option.Some(want) = pinned.get_cloned(rel) else {
         return Result.Err("not in the executed workspace snapshot")
     }
-    let got = blood.query.as_digest(blood.ingest.source_digest(text))
+    let got = blood.query.as_digest(blood.ingest.embedding_digest(text, embeds))
     if got != want {
         return Result.Err("modified on disk during test run; re-run")
     }
@@ -969,7 +970,8 @@ priv fn expect_update_file_posix_hooked(
         Result.Ok(f) => f
         Result.Err(err) => return ExpectFileOutcome.Skipped { warnings: ["expect update skipped ${rel}: ${checkout_open_error_message(move err)}"] }
     }
-    if expect_check_sealed_digest(sealed_files, rel, orig.text) is Result.Err(why) {
+    let disk = blood.drive_core.system_disk()
+    if expect_check_sealed_digest(sealed_files, rel, orig.text, checkout_embeds(mut disk, root, rel, orig.text)) is Result.Err(why) {
         return ExpectFileOutcome.Skipped { warnings: ["expect update skipped ${rel}: ${why}"] }
     }
     let rw = expect_rewrite_source(rel, orig.text, edits)
@@ -1037,7 +1039,7 @@ priv fn expect_update_file_fallback(
         Result.Ok(s) => s
         Result.Err(why) => return ExpectFileOutcome.Skipped { warnings: ["expect update skipped ${rel}: ${why}"] }
     }
-    if expect_check_sealed_digest(sealed_files, rel, orig) is Result.Err(why) {
+    if expect_check_sealed_digest(sealed_files, rel, orig, checkout_embeds(mut disk, root, rel, orig)) is Result.Err(why) {
         return ExpectFileOutcome.Skipped { warnings: ["expect update skipped ${rel}: ${why}"] }
     }
     let rw = expect_rewrite_source(rel, orig, edits)

@@ -318,6 +318,10 @@ priv fn finish_direct_call(mut c: Ctx, scope: Scope, id: std.meta.Expr, span: bl
             if fail_msg_call_node(mut c, scope, span, callee, written_name, args)? is Option.Some(node) {
                 return node
             }
+        } else if written_name == "text" || written_name == "bytes" {
+            if embed_call_node(mut c, span, callee, written_name, args)? is Option.Some(node) {
+                return node
+            }
         }
     }
     let type_args = expr_types(mut c, id, tw)?

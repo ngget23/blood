@@ -1,0 +1,106 @@
+namespace blood.resolve
+
+priv fn embed_test_file(path: str, bytes: [u8]) -> blood.EmbedFile {
+    blood.EmbedFile { path: path.clone(), content: .Bytes { bytes: bytes.to_owned() } }
+}
+
+/// `body` resolved as a whole function body in a unit whose driver read `files`.
+priv fn embed_fixture(body: str, names: Vec<str>, files: Vec<blood.EmbedFile>) -> Fixture fails { blood.Rejected, blood.Unsupported } {
+    let f = fixture("namespace t; fn f() { $body }", names)?
+    f.c.s.embeds = files.clone()
+    let e = expr(mut f.c, f.scope, f.body)?
+    f.c.d = fixture_seal(f, e)?
+    f
+}
+
+/// The words of the `embed_file` refusal `body` gets, or `""` when it resolves.
+priv fn embed_refusal(body: str, names: Vec<str>, files: Vec<blood.EmbedFile>) -> str {
+    try { let _ = embed_fixture(body, names, files)?; "" } catch {
+        blood.Rejected { diags } => if diags.len() == 1 && diags[0].code is .EmbedFile && diags[0].args.len() == 1 && diags[0].args[0] is .Word { text } { text.clone() } else { "another refusal" }
+        blood.Unsupported { .. } => "unsupported"
+    }
+}
+
+/// Bytes `std.embed.decode` reads back from `packed`, by its documented layout.
+priv fn embed_test_decode(packed: str, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let word: u64 = 0
+    for i in 0..packed.len() {
+        word = word | (packed.byte(i).to_u64() << (7 * (i % 8)))
+        if i % 8 == 7 {
+            for k in 0..7u64 { out.push(((word >> (8 * k)) & 255).to_u8()) }
+            word = 0
+        }
+    }
+    out.truncate(len)
+    out
+}
+
+test "embed_paths reads literal paths of whole std.embed calls and nothing else" {
+    let src = """
+namespace app
+// std.embed.text("comment.txt")
+const NOTE: str = "std.embed.text(quoted)"
+const A: str = std.embed.text("a.txt")
+const B: Vec<u8> = std . embed . bytes ( "dir/b.bin" )
+const C: str = std.embed.text("a.txt")
+const D: str = std.embed.text("tab\\tname")
+fn f(p: str) -> str { std.embed.text(p) }
+fn g() -> str { other.embed.text("other.txt") }
+fn h() -> str { std.embed.size("size.txt") }
+"""
+    assert embed_paths(src) == ["a.txt", "dir/b.bin", "tab\tname"]
+    assert embed_paths("namespace app\nfn f() { std.text(\"x\") }\n").len() == 0
+    // A file that does not lex names nothing; the parser reports it.
+    assert embed_paths("namespace app\nconst A: str = std.embed.text(\"a\n").len() == 0
+}
+
+test "embed_encode keeps every byte value at every length around its group size" {
+    for n in [0u64, 1, 6, 7, 8, 13, 14, 15, 256, 1000] {
+        let raw: Vec<u8> = [((i * 37 + 200) & 255).to_u8() for i in 0..n]
+        let packed = embed_encode(raw.view_of())
+        assert std.text.is_ascii(packed) && packed.len() % 8 == 0
+        assert embed_test_decode(packed, n) == raw
+    }
+}
+
+test "embed calls become literals and refuse bad files at the call" {
+    let names: Vec<str> = ["std.embed.text", "std.embed.bytes", "std.embed.decode", "t.text"]
+    let files: Vec<blood.EmbedFile> = [
+        embed_test_file("a.txt", "h\u{e9}llo"),
+        embed_test_file("empty", ""),
+        embed_test_file("raw.bin", b"\x00\xff"),
+        blood.EmbedFile { path: "link", content: .Refused { why: "is a symbolic link" } },
+    ]
+    let text = embed_fixture("std.embed.text(\"a.txt\")", names, files)?
+    assert text.c.d.exprs[0] is std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value } } && value == "h\u{e9}llo"
+    let none = embed_fixture("std.embed.text(\"empty\")", names, files)?
+    assert none.c.d.exprs[0] is std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value } } && value == ""
+    let raw = embed_fixture("std.embed.bytes(\"raw.bin\")", names, files)?
+    assert raw.c.d.exprs[0] is std.meta.ExprNode.Call { args, .. } && args.len() == 2
+    assert raw.c.d.exprs[2] is std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { low: 2, .. } }
+    // Another function called `text` is an ordinary call.
+    let own = embed_fixture("t.text(\"a.txt\")", names, files)?
+    assert own.c.d.exprs[0] is std.meta.ExprNode.Call { args, .. } && args.len() == 1
+
+    let refused: Vec<(str, str)> = [
+        ("std.embed.text(\"raw.bin\")", "`raw.bin` is not UTF-8 text (byte 1): read it with `std.embed.bytes`"),
+        ("std.embed.bytes(\"link\")", "`link` is a symbolic link"),
+        ("std.embed.text(\"absent\")", "`absent` was not read"),
+        ("std.embed.text(f())", "takes one string literal"),
+        ("std.embed.text(\"a\${1}\")", "takes one string literal"),
+        ("std.embed.bytes(\"a.txt\", \"b\")", "takes one string literal"),
+        ("std.embed.text()", "takes one string literal"),
+    ]
+    for row in refused {
+        let said = embed_refusal(row.0, names, files)
+        assert said.contains(row.1)
+    }
+}
+
+test "embed bytes over the limit are refused by size" {
+    let names: Vec<str> = ["std.embed.bytes", "std.embed.decode"]
+    let big: Vec<u8> = Vec.filled(EMBED_BYTES_MAX_BYTES + 1, 7u8)
+    let said = embed_refusal("std.embed.bytes(\"big\")", names, [embed_test_file("big", big.view_of())])
+    assert said.contains("`big` has 1000001 bytes; `std.embed.bytes` takes at most 1000000")
+}

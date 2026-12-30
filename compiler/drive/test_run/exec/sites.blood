@@ -13,11 +13,12 @@ priv struct K2SealedPin {
     policy: blood_core.ContentDigest
 }
 
-priv fn k2_capture_one_file(mut disk: blood.drive_core.Disk, root: str, path: str) -> Option<(str, blood_core.ContentDigest)> needs { std.os.Libc } {
+priv fn k2_capture_one_file(mut disk: blood.drive_core.Disk, root: str, path: str) -> Option<CapturedFile> needs { std.os.Libc } {
     let raw = qv2_read(mut disk, root, path).ok() ?? return .None
     let text = qv2_text(raw, path).ok() ?? return .None
-    let digest = blood.query.as_digest(blood.ingest.source_digest(text))
-    .Some((move text, digest))
+    let embeds = checkout_embeds(mut disk, root, path, text)
+    let digest = blood.ingest.embedding_digest(text, embeds)
+    .Some(CapturedFile { text, embeds, digest })
 }
 
 priv fn k2_restore_find_seal(
@@ -142,15 +143,15 @@ priv fn k2_bind_verify_paths(
     file_batch: Map<str, str>,
     test_paths: Set<str>,
     bind_paths: Set<str>,
-    mut bind_texts: Map<str, str>,
+    mut bind_files: Map<str, CapturedFile>,
     admitted_sites: ImportSites,
     path_decls: Map<str, Vec<u64>>,
 ) -> K2BindVerify needs { std.sys.Fs } {
     let delta_files = blood.ingest.IngestDelta { pkgs: pkgs.clone(), ops: Vec.with_capacity(bind_paths.len()) }
     for p in bind_paths.items_view() {
-        let .Some(text) = bind_texts.remove(p) else { return .Rejected }
+        let .Some(file) = bind_files.remove(p) else { return .Rejected }
         let .Some(batch) = file_batch.get_cloned(p) else { return .Rejected }
-        delta_files.ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: p.clone(), batch, text } })
+        delta_files.ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: p.clone(), batch, text: file.text, embeds: file.embeds } })
     }
     let .Ready(bind) = blood.ingest.checkout_bind(delta_files, decls.len()) else {
         return .NeedFull
@@ -308,8 +309,8 @@ priv fn k2_try_restore_missing_sites(
             }
             for f in prog.files {
                 if !path_decls.contains(f.path) && !admitted_by_path.contains(f.path) {
-                    let .Some((_, digest)) = k2_capture_one_file(mut disk, h.root, f.path) else { return .Rejected }
-                    if pinned_map.get_cloned(f.path) != .Some(digest) { return .Rejected }
+                    let .Some(file) = k2_capture_one_file(mut disk, h.root, f.path) else { return .Rejected }
+                    if pinned_map.get_cloned(f.path) != .Some(blood.query.as_digest(file.digest)) { return .Rejected }
                 }
             }
         }
@@ -317,11 +318,12 @@ priv fn k2_try_restore_missing_sites(
     if missing_paths.len() == 0 { return .Restored }
     let pages: Vec<CheckoutText> = Vec.with_capacity(missing_paths.len())
     let bind_paths = Set.new<str>()
-    let bind_texts = Map.new<str, str>()
+    let bind_files = Map.new<str, CapturedFile>()
     let empty_admitted: [blood_core.DefName] = []
     for p in missing_paths.items_view() {
         let .Some(expected) = path_decls.get_view(p) else { return .NeedFull }
-        let .Some((text, digest)) = k2_capture_one_file(mut disk, h.root, p) else { return .Rejected }
+        let .Some(file) = k2_capture_one_file(mut disk, h.root, p) else { return .Rejected }
+        let digest = blood.query.as_digest(file.digest)
         let matches_pin = pinned_map.get_cloned(p) == .Some(digest)
         if !matches_pin { return .Rejected }
         let admitted_view: [blood_core.DefName] = match admitted_by_path.get_view(p) {
@@ -333,7 +335,7 @@ priv fn k2_try_restore_missing_sites(
             .Rejected => return .Rejected
             .NeedBind => {
                 let _ = bind_paths.insert(p.clone())
-                bind_texts.insert(p.clone(), move text)
+                bind_files.insert(p.clone(), move file)
             }
         }
     }
@@ -342,7 +344,8 @@ priv fn k2_try_restore_missing_sites(
         let .Some(expected) = path_decls.get_view(p) else { return .NeedFull }
         let .Some(admitted) = admitted_by_path.get_view(p) else { continue }
         let covered = admitted.len() == expected.len()
-        let .Some((text, digest)) = k2_capture_one_file(mut disk, h.root, p) else { return .Rejected }
+        let .Some(file) = k2_capture_one_file(mut disk, h.root, p) else { return .Rejected }
+        let digest = blood.query.as_digest(file.digest)
         let matches_pin = pinned_map.get_cloned(p) == .Some(digest)
         if !covered && !matches_pin { return .Rejected }
         match k2_try_load_verified_page(cache_dir, sealed, pin, matches_pin, p, digest, h.sites, expected.view_of(), decls, admitted.view_of()) {
@@ -350,14 +353,14 @@ priv fn k2_try_restore_missing_sites(
             .Rejected => return .Rejected
             .NeedBind => {
                 let _ = bind_paths.insert(p.clone())
-                bind_texts.insert(p.clone(), move text)
+                bind_files.insert(p.clone(), move file)
             }
         }
     }
     let bound_sites: Option<ImportSites> = if bind_paths.len() == 0 {
         .None
     } else {
-        match k2_bind_verify_paths(owner, pin, prog.pkgs, decls, file_batch, test_paths, bind_paths, mut bind_texts, h.sites, path_decls) {
+        match k2_bind_verify_paths(owner, pin, prog.pkgs, decls, file_batch, test_paths, bind_paths, mut bind_files, h.sites, path_decls) {
             .Ok(sites) => .Some(move sites)
             .Rejected => return .Rejected
             .NeedFull => return .NeedFull

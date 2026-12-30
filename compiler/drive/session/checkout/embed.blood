@@ -1,0 +1,81 @@
+/// The package files a source text embeds with `std.embed`. A path is a promise about one package:
+/// building somebody else's code must not read the reader's files, so every read goes through
+/// [[ing_read_checkout]] (no link followed at any step, regular files only) below the directory of
+/// the package that wrote the call, and never below a version-control or package-cache directory.
+namespace blood.drive
+
+/// Directory names no embedded path may pass through: they sit inside a checkout without being
+/// part of its package, and `.git/config` can hold credentials.
+priv const EMBED_PRIVATE_DIRS: [str; 6] = [".git", ".hg", ".svn", ".bzr", ".jj", ".blood"]
+
+/// Why `path` names nothing a package could hold, as words that follow the path.
+priv fn embed_path_fault(path: str) -> Option<str> {
+    if path == "" || checkout_rel_fault(path) is .Some {
+        return .Some("is not a path inside the package: write it relative to the folder of `package.blood`, with `/` and without `.` or `..`")
+    }
+    for part in path.split("/") {
+        // Windows drops trailing dots and spaces, and keeps `GIT~1` as a second name for `.git`.
+        let end = part.len()
+        while end > 0 && (part.byte(end - 1) == '.' || part.byte(end - 1) == ' ') { end -= 1 }
+        let name = std.text.lower(part[0..end])
+        if EMBED_PRIVATE_DIRS.contains(name) || name == "git~1" {
+            return .Some("is under `$part`, which is not part of the package")
+        }
+    }
+    .None
+}
+
+/// The directory of the package holding checkout-relative `path`: its nearest ancestor with a
+/// `package.blood`, else the root of its fetched dependency or of the checkout.
+priv fn embed_package_dir(mut disk: blood.drive_core.Disk, root: str, path: str, package_cache: Option<str>) -> str needs { std.os.Libc } {
+    let external = blood.drive_core.pkg_external_split(path)
+    let top = if external is .Some(dep) { "${blood.host.EXTERNAL_PACKAGE_PREFIX}/${dep.hash_hex}" } else { "" }
+    let dir = blood.drive_core.path_parent_dir(path)
+    while dir != "" && dir != "/" && dir != "." && dir != top {
+        let manifest = "$dir/package.blood"
+        let seen = try { ing_read_checkout(mut disk, root, manifest, cli_disk_for_rel(root, manifest), .Some(0), package_cache)? } catch {
+            blood.drive_core.IoFailed { .. } => return dir
+        }
+        // Anything standing at the manifest's name, readable or not, starts another package.
+        if !(seen is .Missing) { return dir }
+        dir = blood.drive_core.path_parent_dir(dir)
+    }
+    top
+}
+
+/// The content of the file at package-relative `path` in the package at `home`, or why the
+/// compiler does not take it.
+priv fn embed_read(mut disk: blood.drive_core.Disk, root: str, home: str, path: str, package_cache: Option<str>) -> blood.EmbedContent needs { std.os.Libc } {
+    if embed_path_fault(path) is .Some(why) { return .Refused { why } }
+    let rel = if home == "" { path.clone() } else { "$home/$path" }
+    let read = try { ing_read_checkout(mut disk, root, rel, cli_disk_for_rel(root, rel), .Some(blood.resolve.EMBED_TEXT_MAX_BYTES), package_cache)? } catch {
+        blood.drive_core.IoFailed { .. } => return .Refused { why: "cannot be read" }
+    }
+    match read {
+        .Missing => .Refused { why: "does not exist: the compiler looked for `$rel`" }
+        .Refused { why } => .Refused { why: "$why, so it cannot be embedded" }
+        .Bytes { bytes } => {
+            let owner = embed_package_dir(mut disk, root, rel, package_cache)
+            if owner != home { return .Refused { why: "belongs to another package, the one in `$owner`" } }
+            .Bytes { bytes }
+        }
+    }
+}
+
+/// Read every file `text` embeds, for the source at checkout-relative `path` under `root`.
+priv fn checkout_embeds(mut disk: blood.drive_core.Disk, root: str, path: str, text: str, package_cache: Option<str> = .None) -> Vec<blood.EmbedFile> needs { std.os.Libc } {
+    let wanted = blood.resolve.embed_paths(text)
+    if wanted.len() == 0 { return [] }
+    let clean = qv2_source_root(std.path.host_flavor(), root)
+    let home = embed_package_dir(mut disk, clean, path, package_cache)
+    [
+        blood.EmbedFile { path: p.clone(), content: embed_read(mut disk, clean, home, p, package_cache) }
+        for p in wanted
+    ]
+}
+
+/// The digest a capture records for `text` at local `path`, for a verb that read the file again
+/// and must know whether it still means what was checked.
+priv fn checkout_embedding_digest(mut disk: blood.drive_core.Disk, root: str, path: str, text: str) -> blood_core.ContentDigest needs { std.os.Libc } {
+    blood.query.as_digest(blood.ingest.embedding_digest(text, checkout_embeds(mut disk, root, path, text)))
+}

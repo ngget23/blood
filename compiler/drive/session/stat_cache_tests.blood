@@ -71,7 +71,7 @@ priv fn sv_capture(
     rel: str,
     active: bool,
     mut stats: StatCacheV3,
-) -> Result<(str, blood.Hash, bool), blood.ingest.LocatedFault> needs { std.os.Libc } {
+) -> Result<CapturedFile, blood.ingest.LocatedFault> needs { std.os.Libc } {
     let probe = capture_dir_probe_open(root, active)
     defer capture_dir_probe_close(move probe)
     let prof = blood.drive_core.RunProfile.off()
@@ -79,15 +79,15 @@ priv fn sv_capture(
 }
 
 /// The digest and cache-hit flag of a successful live capture, or `None` on a fault.
-priv fn sv_captured(res: Result<(str, blood.Hash, bool), blood.ingest.LocatedFault>) -> Option<(blood.Hash, bool)> {
+priv fn sv_captured(res: Result<CapturedFile, blood.ingest.LocatedFault>) -> Option<(blood.Hash, bool)> {
     match res {
-        Result.Ok((_, digest, skipped)) => Option.Some((digest, skipped)),
+        Result.Ok(CapturedFile { digest, skipped, .. }) => Option.Some((digest, skipped)),
         Result.Err { .. } => Option.None
     }
 }
 
 /// The first diagnostic word of a failed live capture, or `""` when it succeeded.
-priv fn sv_capture_error(res: Result<(str, blood.Hash, bool), blood.ingest.LocatedFault>) -> str {
+priv fn sv_capture_error(res: Result<CapturedFile, blood.ingest.LocatedFault>) -> str {
     match res {
         Result.Err { error } => match error.diags[0].args[0] {
             blood.DiagArg.Word { text } => text.clone(),
@@ -108,7 +108,7 @@ priv fn sv_settle_probe(mut disk: blood.drive_core.Disk, root: str, rel: str, wa
     loop (i: u64 = 0) {
         let res = capture_file(mut disk, root, rel, blood.drive_core.probe_cutoff(), mut probe, mut cache, true, mut prof)
         let ok = match res {
-            Result.Ok((_, digest, _)) => digest == want,
+            Result.Ok(CapturedFile { digest, .. }) => digest == want,
             Result.Err { .. } => false
         }
         if ok && cache.sources.len() > 0u64 { break true }
@@ -460,7 +460,7 @@ test "stat v3: one edited file keeps 699 warm entries and warm probes open nothi
         for i in 0..700u64 {
             let name: str = sv_pad(i)
             match capture_file(mut disk, "$dir/proj", "src/f$name.blood", cutoff, mut probe, mut loaded, true, mut prof) {
-                Result.Ok((_, digest, skipped)) => {
+                Result.Ok(CapturedFile { digest, skipped, .. }) => {
                     if i == 350u64 {
                         assert !skipped && digest.eq(edited_want)
                     } else if skipped && digest.eq(wants[i]) {

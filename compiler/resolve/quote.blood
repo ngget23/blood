@@ -62,7 +62,7 @@ pub fn implicit_std_names() -> Vec<str> {
         "std.Map", "std.Map.new", "std.Map.insert",
         "std.Set", "std.Set.new", "std.Set.insert",
         "std.Copy", "std.Clone", "std.Discard", "std.mem.Arena", "std.caller", "std.Site",
-        "std.ffi.cstr_static",
+        "std.ffi.cstr_static", "std.embed.decode",
         "std.test.Asserts", "std.test.expect_at", "std.test.fail_msg_tag", "std.test.assert_msg_tag",
         "std.time.Duration", "std.tasks.Timeout", "std.tasks.CancelToken.wait_timeout",
         "std.dbg", "std.dbg_site",

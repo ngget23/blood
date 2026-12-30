@@ -110,6 +110,17 @@ pub fn file_digest(text: str) -> blood.Hash {
     blood.digest(SOURCE_DIGEST_DOMAIN, raw)
 }
 
+/// The digest of a file's text together with the files it embeds, each by path and by its bytes or
+/// the reason it was refused, so creating a missing file or replacing a link changes it too. A file
+/// that embeds nothing keeps [[file_digest]].
+pub fn embedding_digest(text: str, embeds: [blood.EmbedFile]) -> blood.Hash {
+    if embeds.len() == 0 { return file_digest(text) }
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(file_digest(text), mut bytes.items)
+    for file in embeds { bind.Pack.pack(file, mut bytes.items) }
+    blood.digest("blood.ingest.embedding-source.v1", bytes.view_of())
+}
+
 /// The slot of the package holding `path`: `k + 1` for the entry of `pkgs` with the longest
 /// root that holds it, `0` when none does or `path` is not a clean normalized relative path.
 pub fn dir_pkg_slot(pkgs: view Vec<blood.PkgMeta>, path: str) -> u64 {

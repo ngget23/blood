@@ -511,7 +511,11 @@ priv fn refresh_once(mut be: LspBackend, can_retry: bool) -> RefreshAttempt need
     for i in 0..std.num.min<u64>(capture.digests.len(), program.files.len()) {
         let rel = cli_path_key(program.files[i].path)
         if !blood.drive_core.pkg_external_dir(rel) && !upstream_paths.contains_str(rel) {
-            be.indexed_digests.insert(move rel, capture.digests[i])
+            // This map vouches for a file's own text, which a digest with embedded files does not.
+            let own: blood_core.ContentDigest = if i < capture.delta.ops.len() && capture.delta.ops[i] is .Upsert { unit } && unit.embeds.len() != 0 {
+                blood.query.as_digest(blood.ingest.source_digest(unit.text))
+            } else { capture.digests[i] }
+            be.indexed_digests.insert(move rel, own)
         }
     }
 

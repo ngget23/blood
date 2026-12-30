@@ -79,11 +79,11 @@ priv struct LintFixPlan {
     priv changes: Vec<FileEditPlan> = []
 }
 
-/// Whether `text` is the very bytes the evaluation checked at `path`. An anchor's offsets are
+/// Whether `digest` is of the very bytes the evaluation checked at `path`. An anchor's offsets are
 /// only meaningful against those bytes; a file edited since then is stale, never re-guessed.
-priv fn lint_fix_observed(read: Qv2Read, path: str, text: str) -> bool {
+priv fn lint_fix_observed(read: Qv2Read, path: str, digest: blood_core.ContentDigest) -> bool {
     match read.observed.get_cloned(path) {
-        Option.Some(seen) => seen == blood.query.as_digest(blood.ingest.source_digest(text))
+        Option.Some(seen) => seen == digest
         Option.None => false
     }
 }
@@ -160,7 +160,7 @@ priv fn lint_fix_load_file(
                 .Skip
             }
             .Ready { snap } => {
-                if !lint_fix_observed(read, path, snap.text) {
+                if !lint_fix_observed(read, path, checkout_embedding_digest(mut disk, root, path, snap.text)) {
                     stale.push(path.clone())
                     return .Skip
                 }

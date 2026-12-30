@@ -529,7 +529,7 @@ priv fn rewrite_process_file(
     if !read_only_manifest { sweep.files_scanned += 1 }
     let updated: Option<str> = .None
     let edit_count: u64 = 0
-    match take_planned_file(mut rewrite_plan, rel, snap.text) {
+    match take_planned_file(mut rewrite_plan, rel, snap.text, checkout_embeds(mut disk, root, rel, snap.text)) {
         .Ok(.Some(planned)) => {
             push_file_notes_json(mut sweep.notes, rel, snap.text, planned.notes.view_of(), fmt)
             if planned.edits.len() > 0 {

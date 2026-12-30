@@ -52,6 +52,24 @@ pub struct Surface {
     pub exprs: Vec<SurfaceExpr>
     pub types: Vec<SurfaceType>
     pub pats: Vec<SurfacePat>
+    /// The package files this unit's `std.embed` calls name, read by the driver before resolution.
+    pub embeds: Vec<EmbedFile> = []
+}
+
+/// One package file a source unit embeds: `path` as the call spells it, relative to the unit's
+/// package root. It travels with the unit's text, because both decide what the unit means.
+@derive(bind.Pack)
+pub struct EmbedFile {
+    pub path: str
+    pub content: EmbedContent
+}
+
+/// What the driver found at an embedded path. `Refused` completes "`path` ...", such as
+/// "is a symbolic link"; the call that names the path is then rejected with those words.
+@derive(bind.Pack)
+pub enum EmbedContent {
+    Bytes { bytes: Vec<u8> }
+    Refused { why: str }
 }
 
 /// A declaration's written visibility marker. Dual-Accept keeps `Bare` effectively public

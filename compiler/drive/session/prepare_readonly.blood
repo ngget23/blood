@@ -363,17 +363,14 @@ priv fn prepare_apply_overrides(mut capture: QueryCapture, overrides: [Qv2Overri
     for i in 0..capture.delta.ops.len() {
         if capture.delta.ops[i] is .Upsert { unit } {
             let Option.Some(text) = qv2_override_text(overrides, unit.path) else { continue }
-            if i < capture.digests.len() {
-                capture.digests[i] = blood.query.as_digest(blood.ingest.source_digest(text))
-            }
             // Clear `omitted` so `checkout_edit_with_disk` binds `text` instead of re-reading disk.
             let _ = capture.omitted.remove(i)
-            capture.delta.ops[i] = .Upsert {
-                unit: blood.ingest.SourceUnit {
-                    path: unit.path.clone(), batch: unit.batch.clone(), text,
-                    default_ns: unit.default_ns.clone(),
-                },
+            let next = blood.ingest.SourceUnit {
+                path: unit.path.clone(), batch: unit.batch.clone(), text,
+                default_ns: unit.default_ns.clone(), embeds: unit.embeds.clone(),
             }
+            if i < capture.digests.len() { capture.digests[i] = blood.query.as_digest(next.digest()) }
+            capture.delta.ops[i] = .Upsert { unit: move next }
         }
     }
 }

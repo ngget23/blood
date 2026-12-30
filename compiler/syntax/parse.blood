@@ -193,7 +193,7 @@ priv fn parse_scratch_keep_vec<T>(mut dst: Vec<T>, move src: Vec<T>, max_cap: u6
 
 /// Return `s`'s cleared arena vectors to `scratch` for reuse by a later `parse_scoped_with_scratch`.
 pub fn parse_scratch_recycle(mut scratch: ParseScratch, move s: Surface) {
-    let Surface { ns: _, ns_span: _, docs, items, members, scopes, exprs, types, pats } = move s
+    let Surface { ns: _, ns_span: _, docs, items, members, scopes, exprs, types, pats, embeds: _ } = move s
     parse_scratch_keep_vec(mut scratch.surface.docs, move docs, PARSE_SCRATCH_MAX_OTHER)
     parse_scratch_keep_vec(mut scratch.surface.items, move items, PARSE_SCRATCH_MAX_OTHER)
     parse_scratch_keep_vec(mut scratch.surface.members, move members, PARSE_SCRATCH_MAX_OTHER)

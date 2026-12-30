@@ -97,6 +97,7 @@ pub enum Code {
     SealedFieldRead
     DbgInExternal
     UndeclaredDep
+    EmbedFile
 }
 
 /// Stable oracle spelling, from the same registry as Code.

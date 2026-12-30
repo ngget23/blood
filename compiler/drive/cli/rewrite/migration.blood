@@ -842,7 +842,7 @@ priv fn splice_candidate_delta(
             .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_error("invalid_edit", "`${unit.path}`: $message", fmt, 1))
         }
         any_edit = true
-        ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: unit.path.clone(), batch: unit.batch.clone(), text: move next } })
+        ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: unit.path.clone(), batch: unit.batch.clone(), text: move next, embeds: unit.embeds.clone() } })
     }
     if !any_edit { return .Ok(.None) }
     .Ok(.Some(blood.ingest.IngestDelta { ops: move ops, pkgs: base_delta.pkgs.clone() }))
@@ -1320,15 +1320,15 @@ priv fn build_rewrite_plan_with_std(
     .Ok(RewritePlan { digests, files, blocked: [], notes: [], used_retired_overlay, retired_remaining })
 }
 
-/// Verify `text` still matches the staged content digest for `rel` and take its pre-planned
+/// Verify `text` and the files it `embeds` still match the staged content digest for `rel` and take its pre-planned
 /// `.Rename` edits and `.Note`s.
-priv fn take_planned_file(mut plan: Option<RewritePlan>, rel: str, text: str) -> Result<Option<PlannedFile>, str> {
+priv fn take_planned_file(mut plan: Option<RewritePlan>, rel: str, text: str, embeds: Vec<blood.EmbedFile> = []) -> Result<Option<PlannedFile>, str> {
     let .Some(p) = std.mem.replace(mut plan, .None) else { return .Ok(.None) }
     let .Some(expected) = p.digests.get_cloned(rel) else {
         plan = .Some(move p)
         return .Err("`$rel` appeared after workspace staging; re-run `blood rewrite`")
     }
-    if blood.query.as_digest(blood.ingest.source_digest(text)) != expected {
+    if blood.query.as_digest(blood.ingest.embedding_digest(text, embeds)) != expected {
         plan = .Some(move p)
         return .Err("`$rel` changed after workspace staging; re-run `blood rewrite`")
     }

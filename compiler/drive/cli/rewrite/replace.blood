@@ -40,7 +40,7 @@ priv fn read_replace_text(
         .TooBig => return .Err(rewrite_error("file_too_large", "`$rel` exceeds $max_bytes bytes", fmt, 1))
         .Unreadable => return .Err(rewrite_error("read_failed", "cannot read `$rel` as a regular UTF-8 file", fmt, 1))
     }
-    if expected is .Some(want) && blood.query.as_digest(blood.ingest.source_digest(snap.text)) != want {
+    if expected is .Some(want) && checkout_embedding_digest(mut disk, root, rel, snap.text) != want {
         return .Err(rewrite_error("stale_file", "`$rel` changed during rewrite; re-run `blood rewrite`", fmt, 1))
     }
     .Ok(snap.text)

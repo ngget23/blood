@@ -34,7 +34,7 @@ priv fn qv2_reread_omitted_file(mut disk: blood.drive_core.Disk, root: str, path
             return .None
         }
     }
-    let got = blood.query.as_digest(blood.ingest.source_digest(text))
+    let got = checkout_embedding_digest(mut disk, root, path, text)
     qv2_sub_end(mut prof, blood.drive_core.ProfileStage.CaptureReadHash, read_t0)
     if got != expect { return .None }
     .Some(move text)

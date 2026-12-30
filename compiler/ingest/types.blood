@@ -219,9 +219,14 @@ pub enum ProbeHit {
 /// One raw source unit handed to M1 or `IngestDelta`. `default_ns` is an ingest-only fallback
 /// namespace for standalone `blood run FILE.blood` scripts (used when a file has no leading
 /// `namespace` header); persisted checkout indexes and content digests do not encode it, so
-/// incremental checkout reuse opts out whenever any unit sets `default_ns != ""`.
+/// incremental checkout reuse opts out whenever any unit sets `default_ns != ""`. `embeds` holds the
+/// package files the text's `std.embed` calls name; [[SourceUnit.digest]] covers them, so a file
+/// whose embedded file changed is a changed file.
 @derive(bind.Pack)
-pub struct SourceUnit { path: str, batch: str, text: str, pub default_ns: str = "" }
+pub struct SourceUnit { path: str, batch: str, text: str, pub default_ns: str = "", pub embeds: Vec<blood.EmbedFile> = [] }
+
+/// Digest of everything `unit` is bound from: its text and its embedded files.
+pub fn SourceUnit.digest(unit: SourceUnit) -> blood.Hash { embedding_digest(unit.text, unit.embeds) }
 
 /// One structured edit operation applied to `NameIndex` in order:
 /// `RemoveKey -> RemoveFile -> Upsert`.

@@ -1,0 +1,24 @@
+namespace std;
+
+/// The packed form of `bytes` the compiler writes: 7 bytes in 8 characters, low bits first.
+priv fn embed_pack(bytes: [u8]) -> str {
+    let out: Vec<u8> = [];
+    let at: u64 = 0;
+    while at < bytes.len() {
+        let word: u64 = 0;
+        for k in 0..7u64 { if at + k < bytes.len() { word = word | (bytes[at + k].to_u64() << (8 * k)) } }
+        for k in 0..8u64 { out.push(((word >> (7 * k)) & 127).to_u8()) }
+        at += 7
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+test "std.embed.decode returns the packed bytes at every length" {
+    for n in 0..40u64 {
+        let raw: Vec<u8> = [((i * 53 + 129) & 255).to_u8() for i in 0..n];
+        assert std.embed.decode(embed_pack(raw.view_of()), n) == raw
+    }
+    assert std.embed.decode("", 0).len() == 0
+    // A length past the packed bytes returns what there is.
+    assert std.embed.decode("", 9).len() == 0
+}

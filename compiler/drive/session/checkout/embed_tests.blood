@@ -1,0 +1,138 @@
+namespace blood.drive
+
+/// Why `path` is refused to the package of `source`, or the text it reads.
+priv fn embed_test_read(root: str, source: str, path: str) -> str needs { std.os.Libc } {
+    let disk = blood.drive_core.system_disk()
+    let clean = "namespace t\nconst A: str = std.embed.text(\"$path\")\n"
+    let files = checkout_embeds(mut disk, root, source, clean)
+    if files.len() != 1 { return "read ${files.len()} files" }
+    match files[0].content {
+        .Bytes { bytes } => std.bytes.to_str(bytes.view_of()) ?? "not text"
+        .Refused { why } => "refused: $why"
+    }
+}
+
+test "embedded files are read below their own package and nowhere else" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = checkout_test_scratch("b2-embed-root")?
+        let out = checkout_test_scratch("b2-embed-out")?
+        defer { std.os.remove_all(root) ?? (); std.os.remove_all(out) ?? () }
+        let d = blood.drive_core.system_disk()
+        for dir in ["src", "data", ".git", "lib", "lib/src", "lib/data"] { std.os.mkdir_all("$root/$dir", 493)? }
+        checkout_test_put(mut d, "$out/secret.txt", "SECRET")?
+        checkout_test_put(mut d, "$root/package.blood", "Package { name: \"app\" }\n")?
+        checkout_test_put(mut d, "$root/top.txt", "top")?
+        checkout_test_put(mut d, "$root/data/a.txt", "a")?
+        checkout_test_put(mut d, "$root/.git/config", "SECRET")?
+        checkout_test_put(mut d, "$root/lib/package.blood", "Package { name: \"lib\" }\n")?
+        checkout_test_put(mut d, "$root/lib/data/a.txt", "lib a")?
+        provide { CheckoutTestFs } {
+            let _ = CheckoutTestFs.symlink("$out/secret.txt", "$root/leaf")?
+            let _ = CheckoutTestFs.symlink(out, "$root/outside")?
+            let _ = CheckoutTestFs.symlink("data", "$root/inside")?
+            let _ = CheckoutTestFs.symlink("/", "$root/lib/slash")?
+            let _ = CheckoutTestFs.mkfifo("$root/pipe", 438)?
+        }
+        // The path starts at the package root whatever folder the source is in.
+        assert embed_test_read(root, "main.blood", "top.txt") == "top"
+        assert embed_test_read(root, "src/deep.blood", "data/a.txt") == "a"
+        assert embed_test_read(root, "lib/src/x.blood", "data/a.txt") == "lib a"
+
+        let refused: Vec<(str, str, str)> = [
+            ("main.blood", "$out/secret.txt", "is not a path inside the package"),
+            ("main.blood", "/etc/passwd", "is not a path inside the package"),
+            ("main.blood", "../secret.txt", "is not a path inside the package"),
+            ("main.blood", "data/../../secret.txt", "is not a path inside the package"),
+            ("main.blood", "data/../top.txt", "is not a path inside the package"),
+            ("main.blood", "./top.txt", "is not a path inside the package"),
+            ("main.blood", "data//a.txt", "is not a path inside the package"),
+            ("main.blood", "data/", "is not a path inside the package"),
+            ("main.blood", "", "is not a path inside the package"),
+            ("main.blood", ".", "is not a path inside the package"),
+            ("main.blood", "..", "is not a path inside the package"),
+            ("main.blood", "data\\\\a.txt", "is not a path inside the package"),
+            ("main.blood", "C:/secret.txt", "is not a path inside the package"),
+            ("main.blood", "top.txt\\x00.png", "is not a path inside the package"),
+            ("lib/src/x.blood", "../top.txt", "is not a path inside the package"),
+            ("main.blood", "leaf", "is a symbolic link"),
+            ("main.blood", "outside/secret.txt", "has a symbolic link ancestor"),
+            ("main.blood", "inside/a.txt", "has a symbolic link ancestor"),
+            ("lib/src/x.blood", "slash/etc/passwd", "has a symbolic link ancestor"),
+            ("main.blood", "pipe", "is not a regular file"),
+            ("main.blood", "data", "is not a regular file"),
+            ("main.blood", ".git/config", "is under `.git`"),
+            ("main.blood", ".GIT/config", "is under `.GIT`"),
+            ("main.blood", ".git./config", "is under `.git.`"),
+            ("main.blood", "GIT~1/config", "is under `GIT~1`"),
+            ("main.blood", ".blood/pkgs/x/a.txt", "is under `.blood`"),
+            ("main.blood", "lib/data/a.txt", "belongs to another package, the one in `lib`"),
+            ("main.blood", "absent.txt", "does not exist: the compiler looked for `absent.txt`"),
+            ("lib/src/x.blood", "top.txt", "does not exist: the compiler looked for `lib/top.txt`"),
+        ]
+        for row in refused {
+            let said = embed_test_read(root, row.0, row.1)
+            assert said.starts_with("refused: ${row.2}")
+            assert !said.contains("SECRET")
+        }
+    }
+}
+
+test "an embedded file may be as large as the limit and no larger" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = checkout_test_scratch("b2-embed-size")?
+        defer { std.os.remove_all(root) ?? () }
+        let d = blood.drive_core.system_disk()
+        let max = blood.resolve.EMBED_TEXT_MAX_BYTES
+        blood.drive_core.disk_replace(mut d, "$root/fits", Vec.filled(max, 97u8))?
+        blood.drive_core.disk_replace(mut d, "$root/over", Vec.filled(max + 1, 97u8))?
+        assert embed_test_read(root, "main.blood", "fits").len() == max
+        assert embed_test_read(root, "main.blood", "over") == "refused: is larger than $max bytes, so it cannot be embedded"
+    }
+}
+
+/// A workspace with an application and just enough `std` for its embeds to resolve and check.
+priv fn embed_test_workspace(root: str) needs { std.sys.Fs } {
+    b2b_put(root, "workspace.blood", "Workspace { members: [\"std\", \".\"] }\n")
+    b2b_put(root, "package.blood", "Package { name: \"app\" }\n")
+    b2b_put(root, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+    b2b_put(root, "std/embed.blood", "namespace std\nservice std.embed.DirectCallOnly { fn text(path: str) -> u64 }\npub fn std.embed.text(path: str) -> u64 needs { std.embed.DirectCallOnly } { std.embed.DirectCallOnly.text(path) }\n")
+    b2b_put(root, "note.txt", "one")
+    b2b_put(root, "main.blood", "namespace app\npub const NOTE: str = std.embed.text(\"note.txt\")\npub fn size() -> u64 { NOTE.len }\n")
+    b2b_put(root, "other.blood", "namespace app\npub fn other() -> u64 { 7 }\n")
+}
+
+test "blood check follows an embedded file through edits, removal and return" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = checkout_test_scratch("b2-embed-check")?
+        let db = checkout_test_scratch("b2-embed-check-db")?
+        defer { std.os.remove_all(root) ?? (); std.os.remove_all(db) ?? () }
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 9, c: 1, d: 7 }, "")?
+        embed_test_workspace(root)
+        assert b2b_check(root, db, id).code == 0
+        assert b2b_check(root, db, id).code == 0
+        // Same length, so only the content tells the two apart.
+        b2b_put(root, "note.txt", "\\xff\\xffz")
+        assert b2b_check(root, db, id).code == 0
+        std.os.unlink("$root/note.txt")?
+        let gone = b2b_check(root, db, id)
+        assert gone.code != 0 && gone.text.contains("embed_file") && gone.text.contains("`note.txt` does not exist") && gone.text.contains("main.blood:2:")
+        // An unrelated edit does not hide the refusal.
+        b2b_put(root, "other.blood", "namespace app\npub fn other() -> u64 { 8 }\n")
+        assert b2b_check(root, db, id).code != 0
+        b2b_put(root, "note.txt", "two")
+        assert b2b_check(root, db, id).code == 0
+    }
+}
+
+test "blood check refuses std.embed used as a value or built by hand" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = checkout_test_scratch("b2-embed-value")?
+        let db = checkout_test_scratch("b2-embed-value-db")?
+        defer { std.os.remove_all(root) ?? (); std.os.remove_all(db) ?? () }
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 9, c: 1, d: 8 }, "")?
+        embed_test_workspace(root)
+        b2b_put(root, "main.blood", "namespace app\nfn pick(f: fn(str) -> u64) -> u64 { f(\"note.txt\") }\npub fn size() -> u64 { pick(std.embed.text) }\n")
+        let said = b2b_check(root, db, id)
+        assert said.code != 0 && said.text.contains("std.embed.DirectCallOnly")
+    }
+}

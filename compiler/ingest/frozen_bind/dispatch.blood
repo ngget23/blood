@@ -1130,10 +1130,10 @@ priv fn frozen_m2_par_cached_list(
     bound
 }
 
-priv fn fb_origin_digest(origin: UnitOrigin, text: str) -> blood.Hash {
+priv fn fb_origin_digest(origin: UnitOrigin, unit: SourceUnit) -> blood.Hash {
     match origin {
         UnitOrigin.File { digest, .. } => digest
-        UnitOrigin.Snippet { .. } => source_digest(text)
+        UnitOrigin.Snippet { .. } => unit.digest()
     }
 }
 
@@ -1147,9 +1147,9 @@ priv fn fb_m2_failed_out(list: UnitList, infos: Vec<M1FileInfo>, idx: u64) -> Pa
         }
     }
     let (digest, faults) = if idx < infos.len() {
-        (fb_origin_digest(infos[idx].origin, u.text), infos[idx].faults.clone())
+        (fb_origin_digest(infos[idx].origin, u), infos[idx].faults.clone())
     } else {
-        (source_digest(u.text), Vec.new<LocatedFault>())
+        (u.digest(), Vec.new<LocatedFault>())
     }
     ParBindOut { path: u.path.clone(), batch: u.batch.clone(), digest, ns: "", faults }
 }

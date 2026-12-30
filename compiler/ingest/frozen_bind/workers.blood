@@ -190,7 +190,7 @@ priv fn fb_m1_from_parsed(
         }
         Result.Err(diags) => (
             M1FileInfo {
-                origin: UnitOrigin.File { path: u.path.clone(), digest: source_digest(u.text) }, ns: "",
+                origin: UnitOrigin.File { path: u.path.clone(), digest: u.digest() }, ns: "",
                 faults: [fb_parse_fault(u.path, diags)],
             },
             Option<blood.Surface>.None,
@@ -457,7 +457,7 @@ priv fn fb_m2_unit<N: NameLookup>(
     pre_digest: Option<blood.Hash>,
     mut m2: FbM2Scratch,
 ) -> ParBindOut {
-    let digest = pre_digest ?? source_digest(unit.u.text)
+    let digest = pre_digest ?? unit.u.digest()
     match cold_parse_unit_with_scratch(unit.u, mut scratch) {
         Result.Err(diags) => ParBindOut {
             path: unit.u.path.clone(), batch: unit.u.batch.clone(), digest, ns: "",
@@ -527,7 +527,7 @@ priv fn fb_m2_chunk_rows_list(
 }
 
 priv fn fb_m2_cached_one<N: NameLookup>(src: FbM2Source<N>, ctx: FbM2Ctx, unit: FbM2Unit, info: M1FileInfo, move s: blood.Surface, mut m2: FbM2Scratch) -> ParBindOut {
-    let digest = fb_origin_digest(info.origin, unit.u.text)
+    let digest = fb_origin_digest(info.origin, unit.u)
     let (bo, _) = fb_m2_bind_surface(src, ctx, unit, move s, info.refs, digest, info.own_pins, mut m2)
     bo
 }

@@ -566,6 +566,14 @@ priv fn capture_dir_probe_close(move p: CaptureDirProbe) needs { std.os.Libc } {
     capture_close_opt_dir(move root_fd)
 }
 
+/// One captured source file. `skipped` marks a stat-cache hit, whose `text` was not read.
+priv struct CapturedFile {
+    text: str = ""
+    embeds: Vec<blood.EmbedFile> = []
+    digest: blood.Hash
+    skipped: bool = false
+}
+
 /// Reuse V3 observations only for a regular file below checked directories.
 /// A metadata miss always reads bytes before recording its new stamp.
 /// Kept as the live capture entry (`blood.drive.capture_file`) that invokes `capture_dir_probe`,
@@ -580,7 +588,7 @@ fn capture_file(
     reuse: bool,
     mut prof: blood.drive_core.RunProfile,
     package_cache: Option<str> = .None,
-) -> Result<(str, blood.Hash, bool), blood.ingest.LocatedFault> needs { std.os.Libc } {
+) -> Result<CapturedFile, blood.ingest.LocatedFault> needs { std.os.Libc } {
     let stat_t0 = qv2_file_sub_begin(prof)
     let observe = disk.is_system() && !blood.drive_core.pkg_external_dir(path) && checkout_rel_fault(path) is .None
     let parents_checked = false
@@ -608,7 +616,7 @@ fn capture_file(
             stat_v3_hit(saved, stamp, row.digest, cutoff) &&
             (parents_checked || stat_v3_parents(root, path)) {
             qv2_sub_end(mut prof, blood.drive_core.ProfileStage.CaptureStat, stat_t0)
-            return .Ok(("", row.digest, true))
+            return .Ok(CapturedFile { digest: row.digest, skipped: true })
         }
     }
     qv2_sub_end(mut prof, blood.drive_core.ProfileStage.CaptureStat, stat_t0)
@@ -629,7 +637,15 @@ fn capture_file(
             return .Err(fault)
         }
     }
-    let digest = blood.ingest.source_digest(text)
+    let embeds = checkout_embeds(mut disk, root, path, text, package_cache)
+    let digest = blood.ingest.embedding_digest(text, embeds)
+    // The stat cache watches one file. A source that embeds others is read each time, so an edit
+    // to an embedded file is never missed.
+    if embeds.len() != 0 {
+        stat_v3_evict(mut stats, path)
+        qv2_sub_end(mut prof, blood.drive_core.ProfileStage.CaptureReadHash, read_t0)
+        return .Ok(CapturedFile { text, embeds, digest })
+    }
     // Re-stat via the path string (not only the pinned `probe`) so a mid-loop ancestor swap
     // between `before` and `qv2_read` cannot record `before`'s stamp for bytes read through a link.
     if before is .Some(stamp) && stat_v3_regular(stamp.mode) && blood.drive_core.probe_stat_safe(stamp, cutoff) &&
@@ -638,7 +654,7 @@ fn capture_file(
         stats.dirty = true
     } else { stat_v3_evict(mut stats, path) }
     qv2_sub_end(mut prof, blood.drive_core.ProfileStage.CaptureReadHash, read_t0)
-    .Ok((text, digest, false))
+    .Ok(CapturedFile { text, digest })
 }
 
 priv fn query_v2_capture(mut disk: blood.drive_core.Disk, root: str, program: blood.drive_core.PkgProgram, mut stats: StatCacheV3, reuse: bool) -> QueryCapture needs { std.os.Libc } {
@@ -688,24 +704,24 @@ priv fn query_v2_capture_with_ops(mut disk: blood.drive_core.Disk, root: str, pr
     for f in program.files {
         if has_overlays && !blood.drive_core.pkg_external_dir(f.path) {
             if overlays.get_cloned_str(cli_path_key(f.path)) is .Some(ov_text) {
-                let hash = blood.ingest.source_digest(ov_text)
-                digests.push(blood.query.as_digest(hash))
+                let embeds = checkout_embeds(mut disk, root, f.path, ov_text)
+                digests.push(blood.query.as_digest(blood.ingest.embedding_digest(ov_text, embeds)))
                 if want_ops {
                     if f.is_test { let _ = test_paths.insert(f.path.clone()) }
-                    ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: f.path.clone(), batch: f.batch.clone(), text: ov_text } })
+                    ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: f.path.clone(), batch: f.batch.clone(), text: ov_text, embeds } })
                 }
                 continue
             }
         }
-        let (text, hash, skipped) = match capture_file(mut disk, root, f.path, cutoff, mut probe, mut stats, reuse, mut prof, program.package_cache) {
+        let got = match capture_file(mut disk, root, f.path, cutoff, mut probe, mut stats, reuse, mut prof, program.package_cache) {
             .Ok(row) => row
             .Err(fault) => { faults.push(fault); continue }
         }
-        digests.push(blood.query.as_digest(hash))
+        digests.push(blood.query.as_digest(got.digest))
         if want_ops {
-            if skipped { let _ = omitted.insert(ops.len()) }
+            if got.skipped { let _ = omitted.insert(ops.len()) }
             if f.is_test { let _ = test_paths.insert(f.path.clone()) }
-            ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: f.path.clone(), batch: f.batch.clone(), text } })
+            ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: f.path.clone(), batch: f.batch.clone(), text: got.text, embeds: got.embeds } })
         }
     }
     let pkgs = if want_ops { program.pkgs.clone() } else { [] }

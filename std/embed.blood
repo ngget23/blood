@@ -1,0 +1,48 @@
+/// std.embed: a file of the package, read by the compiler and put into the program.
+///
+/// `const PROMPT: str = std.embed.text("prompt.md")` holds the file's text and
+/// `const ICON: Vec<u8> = std.embed.bytes("icon.png")` its bytes. The path is a string literal
+/// relative to the directory holding the package's `package.blood`, and the file must belong to
+/// that package. Nothing is read when the program runs. Changing the file rebuilds what uses it.
+namespace std;
+
+/// Keeps [[std.embed.text]] and [[std.embed.bytes]] to calls the compiler replaces with a file's
+/// content. No layer provides it, so a function value or a call built by a `quote` is refused by
+/// `blood check` as an unmet need instead of returning something that is not the file.
+pub service std.embed.DirectCallOnly {
+    fn text(path: str) -> str;
+    fn bytes(path: str) -> Vec<u8>;
+}
+
+/// The UTF-8 text of the package file at `path`, up to 4 MiB. The compiler replaces the call with
+/// the string, so it costs what a string literal costs.
+pub fn std.embed.text(path: str) -> str needs { std.embed.DirectCallOnly } {
+    std.embed.DirectCallOnly.text(path)
+}
+
+/// The bytes of the package file at `path`, up to 1,000,000 of them. Store the result in a
+/// `const`: it is built once, at compile time, and lends as `[u8]`. Anywhere else each call
+/// copies the bytes into a new `Vec`.
+pub fn std.embed.bytes(path: str) -> Vec<u8> needs { std.embed.DirectCallOnly } {
+    std.embed.DirectCallOnly.bytes(path)
+}
+
+/// The call the compiler writes for [[std.embed.bytes]]: the first `len` bytes of `packed`, whose
+/// every 8 ASCII characters carry 7 bytes, low bits first. A `const` initializer has no other way
+/// to hold a large byte buffer cheaply: a `b"..."` literal is one expression per byte.
+pub fn std.embed.decode(packed: str, len: u64) -> Vec<u8> {
+    let src: [u8] = packed;
+    let out: Vec<u8> = Vec.with_capacity(src.len() + 1);
+    let at: u64 = 0;
+    while at + 8 <= src.len() {
+        let w = std.bytes.load_u64_le(src, at);
+        let pairs = (w & 0x007f007f007f007f) | ((w & 0x7f007f007f007f00) >> 1);
+        let quads = (pairs & 0x00003fff00003fff) | ((pairs & 0x3fff00003fff0000) >> 2);
+        let word = (quads & 0x000000000fffffff) | ((quads & 0x0fffffff00000000) >> 4);
+        out.push_u32_le((word & 0xffffffff).to_u32());
+        out.push_u24_le((word >> 32).to_u32());
+        at += 8
+    }
+    out.truncate(len);
+    out
+}

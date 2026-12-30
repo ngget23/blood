@@ -1,0 +1,120 @@
+/// `std.embed.text("...")` and `std.embed.bytes("...")`: which files a source text names, and the
+/// literal each call becomes. Resolution never opens a file: the driver reads what
+/// [[embed_paths]] lists and attaches it to the parsed unit as `Surface.embeds`.
+namespace blood.resolve;
+
+/// The largest file `std.embed.text` takes. A definition's stored form stops decoding a little
+/// under 16 MiB, so the limit leaves room for the rest of the definition.
+pub const EMBED_TEXT_MAX_BYTES: u64 = 4_194_304
+/// The largest file `std.embed.bytes` takes: a `const` holds at most
+/// `compiler.MAX_SEQUENCE_ITEMS` items, its enclosing value included.
+pub const EMBED_BYTES_MAX_BYTES: u64 = 1_000_000
+
+/// Tokens of `std.embed.text("...")` up to its string literal, comparing spellings.
+priv const EMBED_CALL_HEAD: [str; 4] = ["std", ".", "embed", "."]
+
+/// The path every `std.embed.text("...")` and `std.embed.bytes("...")` in `text` names, once each in
+/// source order. The scan reads tokens, so comments, strings and other calls name nothing, and a
+/// path that is not a plain string literal is left for the resolver to refuse at the call.
+pub fn embed_paths(text: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    if !text.contains("embed") { return paths }
+    let toks = try { blood.parse_lex(text)? } catch { blood.Rejected { .. } => return paths }
+    let head = EMBED_CALL_HEAD.len()
+    for i in 0..toks.len() {
+        if i + head + 2 >= toks.len() { break }
+        let named = for k in 0..head { if toks[i + k].text != EMBED_CALL_HEAD[k] { break false } } else { true }
+        if !named { continue }
+        let op = toks[i + head].text
+        if (op != "text" && op != "bytes") || toks[i + head + 1].text != "(" { continue }
+        let arg = toks[i + head + 2]
+        if !(arg.kind is .Quoted) { continue }
+        let lit = try { literal(arg.text, arg.span)? } catch {
+            blood.Rejected { .. } => continue
+            blood.Unsupported { .. } => continue
+        }
+        let std.meta.Literal.Str { value } = lit else { continue }
+        if !paths.contains(value) { paths.push(value) }
+    }
+    paths
+}
+
+priv fn embed_reject(at: blood.TextSpan, text: str) -> blood.Rejected {
+    word_reject(blood.Code.EmbedFile, at, text)
+}
+
+/// The path a `std.embed` call passes, when it passes exactly one string literal.
+priv fn embed_path_arg(s: blood.Surface, args: CallArgs) -> Option<str> {
+    if call_args_len(args) != 1 { return .None }
+    let e = call_arg_at(args, 0).value
+    if e.index() >= s.exprs.len() { return .None }
+    let blood.SurfaceExprKind.Lit { spelling } = s.exprs[e.index()].kind else { return .None }
+    let lit = try { literal(spelling, s.exprs[e.index()].span)? } catch {
+        blood.Rejected { .. } => return .None
+        blood.Unsupported { .. } => return .None
+    }
+    if lit is std.meta.Literal.Str { value } { .Some(value) } else { .None }
+}
+
+/// `bytes` as ASCII text, 7 bytes in every 8 characters, low bits first: what `std.embed.decode`
+/// reads back. The last group is padded with zero bytes.
+pub fn embed_encode(bytes: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>((bytes.len() / 7 + 1) * 8)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let word: u64 = 0
+        for k in 0..7u64 {
+            if at + k < bytes.len() { word = word | (bytes[at + k].to_u64() << (8 * k)) }
+        }
+        for k in 0..8u64 { out.push(((word >> (7 * k)) & 127).to_u8()) }
+        at += 7
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+/// The literal a direct call to `std.embed.text` or `std.embed.bytes` becomes, or `.None` when
+/// `callee` is another function of that name. Every problem with the file is refused here, at the
+/// call that names it.
+priv fn embed_call_node(mut c: Ctx, span: blood.TextSpan, callee: std.meta.Def, written_name: str, args: CallArgs) -> Option<std.meta.ExprNode> fails { blood.Rejected } {
+    let .Some(target) = std_binding(c, "embed.$written_name") else { return .None }
+    let blood.DefRef.External { slot } = c.d.refs[callee.id] else { return .None }
+    if c.d.slots[slot.to_u64()].target != target { return .None }
+    let .Some(path) = embed_path_arg(c.s, args) else {
+        fail embed_reject(span, "`std.embed.$written_name` takes one string literal, the path of a file in this package: `std.embed.$written_name(\"data/file\")`. The file is read when the program is built, so the path cannot be computed")
+    }
+    let found: Option<blood.EmbedContent> = for file in c.s.embeds {
+        if file.path == path { break .Some(file.content.clone()) }
+    } else { .None }
+    let content = found ?? fail embed_reject(span, "`$path` was not read: write the whole call as `std.embed.$written_name(\"$path\")`, outside an interpolated string")
+    let bytes = match content {
+        .Bytes { bytes } => bytes
+        .Refused { why } => fail embed_reject(span, "`$path` $why")
+    }
+    if written_name == "text" {
+        let value = try { std.bytes.to_str(bytes.view_of())? } catch {
+            std.Malformed { at } => fail embed_reject(span, "`$path` is not UTF-8 text (byte $at): read it with `std.embed.bytes`")
+        }
+        return .Some(std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value } })
+    }
+    if bytes.len() > EMBED_BYTES_MAX_BYTES {
+        fail embed_reject(span, "`$path` has ${bytes.len()} bytes; `std.embed.bytes` takes at most $EMBED_BYTES_MAX_BYTES")
+    }
+    let .Some(decode) = std_binding(c, "embed.decode") else { return .None }
+    // The two literals sit one wire level below the call.
+    if c.depth + c.wire_extra + 1 >= MAX_WIRE_RESOLVE_DEPTH { fail depth_reject(span) }
+    let decode_def = def_ref(mut c, decode)
+    let packed = reserve_expr_at(mut c, span.lo, span.hi)
+    fill_expr(mut c, packed, std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: embed_encode(bytes.view_of()) } })
+    let len = reserve_expr_at(mut c, span.lo, span.hi)
+    fill_expr(mut c, len, std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { high: 0, low: bytes.len() } })
+    .Some(std.meta.ExprNode.Call {
+        callee: decode_def,
+        type_args: [],
+        has_member: false,
+        member: "",
+        args: [
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: packed },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: len },
+        ],
+    })
+}
