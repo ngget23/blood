@@ -819,11 +819,13 @@ priv fn lsp_index_from_read(
         let rel = cli_path_key(d.path)
         let is_up = upstream_pkgs.contains_str(d.name.pkg)
         let is_open = !is_up && uri_by_rel.contains_str(rel)
+        let members: Vec<LspMember> = []
         let (sig, doc_text): (str, str) = if d.loaded {
             let source = k2_def_source(read, d)
             let sig = extract_def_sig_with_scratch(
                 source, d.display, d.tag, k2_impl_target(read, d), mut sig_scratch,
             )
+            if lsp_tag_has_members(d.tag) { members = lsp_members_of(source) }
             (sig, d.sidecar.docs.clone())
         } else {
             (d.display.clone(), "")
@@ -927,7 +929,37 @@ priv fn lsp_index_from_read(
             selection_span: sel_span,
             parent_def_index: .None,
             container_name: container,
+            is_private: d.private,
+            members: move members,
         })
+    }
+
+    let uses: Vec<LspDefUse> = []
+    for i in user_rows {
+        let d = read.defs[i]
+        let .Some(a) = d.anchor else { continue }
+        let .Some(from) = row_to_out.get_cloned(i) else { continue }
+        if !d.loaded || lsp_is_derive_stub(d) { continue }
+        for e in 0u64..d.def.exprs.len() {
+            if e >= d.spans.len() { break }
+            let by_slot: Option<u64> = match lsp_expr_slot_id(d, d.def.exprs[e]) {
+                .Some(sid) => read.by_id.get_cloned(sid)
+                .None => .None
+            }
+            let row: Option<u64> = match by_slot {
+                .Some(r) => .Some(r)
+                .None => match raw_targets_by_row.get_view(i) {
+                    .Some(m) => m.get_cloned(e.to_u32())
+                    .None => .None
+                }
+            }
+            let .Some(to_row) = row else { continue }
+            let .Some(to) = row_to_out.get_cloned(to_row) else { continue }
+            if defs[to].is_upstream_std { continue }
+            let es = d.spans[e]
+            if es.len == 0 { continue }
+            uses.push(LspDefUse { in_def: from.to_u32(), target: to.to_u32(), lo: a.file_byte_lo + es.rel_lo, len: es.len })
+        }
     }
 
     // Build a fresh `SnapshotStore` and per-document navigation index so no stale aliased URI
@@ -951,6 +983,8 @@ priv fn lsp_index_from_read(
     be.defs = defs
     be.defs_by_path = defs_by_path
     be.expr_targets = expr_targets_by_def
+    be.uses = uses
+    be.types = type_resolver
     be.snapshots = next_snapshots
     be.open_base_text.clear()
     be.indexed_digests.clear()

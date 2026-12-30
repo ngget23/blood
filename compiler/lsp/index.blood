@@ -11,6 +11,9 @@ priv const MAX_SYMBOL_DEPTH: u64 = 64u64
 /// Maximum number of `SymbolInformation` entries returned by one `workspace/symbol` query.
 pub const WORKSPACE_SYMBOL_CAP: u64 = 200u64
 
+/// Maximum number of proposals in one `textDocument/completion` reply.
+pub const COMPLETION_CAP: u64 = 400u64
+
 priv fn idx_sat_add(a: u64, b: u64) -> u64 {
     let cap: u64 = std.u64.MAX
     if b > cap - a { cap } else { a + b }

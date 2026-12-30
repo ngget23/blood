@@ -20,6 +20,8 @@ pub const ERR_METHOD_NOT_FOUND: i32 = -32601i32
 pub const ERR_INVALID_PARAMS: i32 = -32602i32
 pub const ERR_SERVER_NOT_INITIALIZED: i32 = -32002i32
 pub const ERR_REQUEST_CANCELLED: i32 = -32800i32
+/// A well-formed request the server declines, with the reason in the message.
+pub const ERR_REQUEST_FAILED: i32 = -32803i32
 
 /// LSP `TextDocumentSyncKind` values.
 pub const SYNC_FULL: u32 = 1u32
@@ -72,6 +74,18 @@ pub const SYMBOL_CONSTANT: u32 = 14u32
 pub const SYMBOL_ENUM_MEMBER: u32 = 22u32
 pub const SYMBOL_STRUCT: u32 = 23u32
 pub const SYMBOL_TYPE_PARAMETER: u32 = 26u32
+
+pub const COMPLETION_METHOD: u32 = 2u32
+pub const COMPLETION_FUNCTION: u32 = 3u32
+pub const COMPLETION_FIELD: u32 = 5u32
+pub const COMPLETION_VARIABLE: u32 = 6u32
+pub const COMPLETION_INTERFACE: u32 = 8u32
+pub const COMPLETION_MODULE: u32 = 9u32
+pub const COMPLETION_ENUM: u32 = 13u32
+pub const COMPLETION_KEYWORD: u32 = 14u32
+pub const COMPLETION_ENUM_MEMBER: u32 = 20u32
+pub const COMPLETION_CONSTANT: u32 = 21u32
+pub const COMPLETION_STRUCT: u32 = 22u32
 
 /// JSON-RPC 2.0 request identifier: integer, string, or `null`.
 @derive(std.Eq, std.Hash, std.Show)
@@ -243,6 +257,18 @@ pub struct TextDocumentSyncOptions {
     @std.Json(omit_empty: true) pub save: Option<SaveOptions> = .None,
 }
 
+/// `textDocument/completion` options advertised by the server.
+@derive(std.Json, std.Eq)
+pub struct CompletionOptions {
+    @std.Json(rename: "triggerCharacters") pub trigger_characters: Vec<str>,
+}
+
+/// `textDocument/rename` options advertised by the server.
+@derive(std.Json, std.Eq, Copy)
+pub struct RenameOptions {
+    @std.Json(rename: "prepareProvider") pub prepare_provider: bool,
+}
+
 /// Capabilities advertised by `blood lsp`.
 @derive(std.Json, std.Eq)
 pub struct ServerCapabilities {
@@ -253,6 +279,9 @@ pub struct ServerCapabilities {
     pub document_symbol_provider: bool,
     pub workspace_symbol_provider: bool,
     pub folding_range_provider: bool,
+    pub completion_provider: CompletionOptions,
+    pub references_provider: bool,
+    pub rename_provider: RenameOptions,
 }
 
 /// Result returned by `initialize`.
@@ -317,11 +346,34 @@ pub struct DidSaveTextDocumentParams {
     @std.Json(omit_empty: true) pub text: Option<str> = .None,
 }
 
-/// Parameters shared by `textDocument/hover` and `textDocument/definition`.
+/// Parameters shared by `textDocument/hover`, `textDocument/definition`,
+/// `textDocument/completion` and `textDocument/prepareRename`.
 @derive(std.Json, std.Eq)
 pub struct TextDocumentPositionParams {
     @std.Json(rename: "textDocument") pub text_document: TextDocumentIdentifier,
     pub position: Position,
+}
+
+/// Whether a `textDocument/references` result includes the declaration itself.
+@derive(std.Json, std.Eq, Copy)
+pub struct ReferenceContext {
+    @std.Json(rename: "includeDeclaration") pub include_declaration: bool,
+}
+
+/// Parameters of `textDocument/references`.
+@derive(std.Json, std.Eq)
+pub struct ReferenceParams {
+    @std.Json(rename: "textDocument") pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+    pub context: ReferenceContext,
+}
+
+/// Parameters of `textDocument/rename`.
+@derive(std.Json, std.Eq)
+pub struct RenameParams {
+    @std.Json(rename_all: "camelCase") pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+    pub new_name: str,
 }
 
 /// Parameters of `textDocument/documentSymbol`.
@@ -387,6 +439,37 @@ pub struct MarkupContent {
 pub struct Hover {
     pub contents: MarkupContent,
     @std.Json(omit_empty: true) pub range: Option<Range> = .None,
+}
+
+/// Replacement of `range` by `new_text`.
+@derive(std.Json, std.Eq)
+pub struct TextEdit {
+    @std.Json(rename_all: "camelCase") pub range: Range,
+    pub new_text: str,
+}
+
+/// Edits per document URI, returned by `textDocument/rename`.
+@derive(std.Json)
+pub struct WorkspaceEdit {
+    pub changes: Map<str, Vec<TextEdit>>,
+}
+
+/// One `textDocument/completion` proposal.
+@derive(std.Json, std.Eq)
+pub struct CompletionItem {
+    @std.Json(rename_all: "camelCase") pub label: str,
+    pub kind: u32,
+    @std.Json(omit_empty: true) pub detail: Option<str> = .None,
+    pub sort_text: str,
+    pub text_edit: TextEdit,
+}
+
+/// Result of `textDocument/completion`. `is_incomplete` asks the client to query again as the
+/// word grows, because the list was cut at `COMPLETION_CAP`.
+@derive(std.Json, std.Eq)
+pub struct CompletionList {
+    @std.Json(rename: "isIncomplete") pub is_incomplete: bool,
+    pub items: Vec<CompletionItem>,
 }
 
 /// Hierarchical outline node returned by `textDocument/documentSymbol`.

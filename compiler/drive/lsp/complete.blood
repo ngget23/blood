@@ -1,0 +1,729 @@
+/// Completion for `blood lsp`.
+///
+/// The file is usually broken while someone types, so completion never needs a clean check. It
+/// puts a name at the cursor and parses the text again; when the rest of the file does not parse
+/// either, it drops what follows the cursor and closes the open brackets. Types come from written
+/// annotations and signatures. A receiver whose type is not found that way gets no proposals, since
+/// a wrong list is worse than none.
+namespace blood.drive;
+
+priv const LSP_CURSOR_NAME: str = "blood_cursor"
+priv const LSP_TYPE_MAX_DEPTH: u32 = 24
+
+/// Words offered where a statement or an item can start.
+priv const LSP_KEYWORDS: [str; 34] = [
+    "assert", "break", "const", "continue", "defer", "else", "enum", "errdefer", "fail", "fails",
+    "false", "fn", "for", "if", "impl", "in", "is", "let", "loop", "match", "move", "mut",
+    "namespace", "needs", "priv", "provide", "pub", "return", "struct", "test", "trait", "true",
+    "try", "while",
+]
+
+/// A type as far as completion follows it: its full name and arguments. A slice or array is `[]`.
+priv struct LspTy {
+    head: str
+    args: Vec<LspTy> = []
+}
+
+/// What completion knows about one definition, from the workspace or from `std`.
+priv struct LspDeclView {
+    display: str
+    sig: str
+    members: Vec<LspMember>
+}
+
+/// A definition's signature, parsed back.
+priv struct LspFnShape {
+    generics: Vec<str>
+    params: Vec<LspTy>
+    ret: Option<LspTy>
+}
+
+/// The text to complete in, as parsed with a name at the cursor.
+priv struct LspCursorParse {
+    surf: blood.Surface
+    hit: Option<LspScopeHit>
+    sources: Map<u64, LspBindSource>
+}
+
+priv struct LspTyper {
+    priv surf: blood.Surface
+    priv hit: LspScopeHit
+    priv sources: Map<u64, LspBindSource>
+    priv rel: str
+}
+
+priv struct LspProposals {
+    priv word: str
+    priv range: blood.lsp.Range
+    priv seen: Set<str> = Set.new()
+    priv items: Vec<blood.lsp.CompletionItem> = []
+}
+
+priv fn lsp_tag_has_members(tag: str) -> bool {
+    tag == "struct" || tag == "enum" || tag == "service" || tag == "trait"
+}
+
+priv fn lsp_span_text(source: str, span: blood.TextSpan) -> str {
+    let lo = span.lo.to_u64()
+    let hi = span.hi.to_u64()
+    if lo > hi || hi > source.len() { return "" }
+    std.text.trim(source[lo..hi].clone())
+}
+
+priv fn lsp_type_text(surf: blood.Surface, source: str, ty: blood.SurfaceTyId) -> str {
+    let i = blood.Ordinal.index(ty)
+    if i < surf.types.len() { lsp_span_text(source, surf.types[i].span) } else { "" }
+}
+
+/// The fields, variants or operations written in one type's source.
+priv fn lsp_members_of(source: str) -> Vec<LspMember> {
+    let .Ok(surf) = (try blood.parse_scoped(source, "")) else { return [] }
+    if surf.items.len() == 0 { return [] }
+    let out: Vec<LspMember> = []
+    match surf.items[0].kind {
+        .Struct { fields } => {
+            for f in fields {
+                out.push(LspMember {
+                    name: f.name.clone(), kind: .Field, text: lsp_type_text(surf, source, f.ty), is_private: f.private,
+                })
+            }
+        }
+        .Enum { variants } => {
+            for v in variants {
+                let payload: Vec<(str, str)> = []
+                for f in v.fields { payload.push((f.name.clone(), lsp_type_text(surf, source, f.ty))) }
+                out.push(LspMember {
+                    name: v.name.clone(), kind: .Variant, text: lsp_span_text(source, v.span),
+                    is_private: v.private, payload: move payload,
+                })
+            }
+        }
+        .Service { members, .. } | .Trait { members, .. } => {
+            for m in members {
+                let mi = blood.Ordinal.index(m)
+                if mi >= surf.members.len() { continue }
+                let it = surf.members[mi]
+                out.push(LspMember { name: it.name.clone(), kind: .Op, text: lsp_span_text(source, it.span) })
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+/// Reads every public `std` definition's signature from the sealed pack, once per `std` store.
+priv fn lsp_ensure_std_decls(mut be: LspBackend) needs { std.sys.Fs } {
+    if !be.std_lib.k2 || be.std_lib.key.is_zero() || be.std_decls_key == be.std_lib.key { return }
+    let .Some(decls) = lsp_read_std_decls(be.std_lib) else { return }
+    be.std_decls = move decls
+    be.std_decls_key = be.std_lib.key
+}
+
+priv fn lsp_read_std_decls(lib: QueryStd) -> Option<Vec<LspStdDecl>> needs { std.sys.Fs } {
+    let found: Option<(std.sys.Stat, Vec<u8>)> = try blood.store_v2.read_bounded(
+        "${std_bundle(lib.dir, lib.key)}/std.pack", STD_PACK_LIMIT,
+    )
+    let (_, raw) = found ?? return .None
+    if blood_core.digest(K2_PACK_DOMAIN, raw.view_of()) != lib.pack_digest { return .None }
+    let bytes: [u8] = raw.view_of()
+    let out: Vec<LspStdDecl> = []
+    let scratch = blood.parse_scratch_new()
+    let count = lib.paths.len()
+    let pos = 0u64
+    for i in 0u64..count {
+        let n = (try blood.store_v2.record_length(bytes[pos..bytes.len()])).ok() ?? return .None
+        if n > STD_FRAME_LIMIT { return .None }
+        let frame = (try blood.store_v2.open_envelope<StdFrame>(STD_ROWS_DOMAIN, bytes[pos..pos + n])).ok() ?? return .None
+        if frame.key != lib.key || frame.index != i || frame.count != count { return .None }
+        pos += n
+        for row in frame.file.rows {
+            let blood.ingest.BindKey.Item { scope: .Public, ns, name } = row.key else { continue }
+            if row.binding.text is .None { continue }
+            let source = std.bytes.to_str(row.snippet.view_of()) ?? continue
+            let display = blood.declared_join(ns, name)
+            let sig = extract_def_sig_with_scratch(source, display, "item", .FromDisplay, mut scratch)
+            let members = if lsp_tag_has_members(lsp_sig_tag(sig)) { lsp_members_of(source) } else { [] }
+            out.push(LspStdDecl { display, sig, members })
+        }
+    }
+    out.sort_by({ a, b => std.text.cmp(a.display, b.display) })
+    .Some(out)
+}
+
+/// The kind of definition a signature declares, read from its leading words.
+priv fn lsp_sig_tag(sig: str) -> str {
+    for word in sig.split(" ") {
+        if word == "pub" || word == "priv" || word == "linear" || word == "extern" || word == "shareable" || word.starts_with("@") {
+            continue
+        }
+        return if word == "type" { "refined" } else { word.clone() }
+    }
+    ""
+}
+
+priv fn lsp_completion_kind(tag: str) -> u32 {
+    if tag == "fn" { blood.lsp.COMPLETION_FUNCTION }
+    else if tag == "enum" { blood.lsp.COMPLETION_ENUM }
+    else if tag == "const" { blood.lsp.COMPLETION_CONSTANT }
+    else if tag == "trait" || tag == "service" { blood.lsp.COMPLETION_INTERFACE }
+    else { blood.lsp.COMPLETION_STRUCT }
+}
+
+/// Index of the first `std` definition whose name is not less than `key`.
+priv fn lsp_std_lower_bound(decls: [LspStdDecl], key: str) -> u64 {
+    let lo = 0u64
+    let hi = decls.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.text.cmp(decls[mid].display, key) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The definition named exactly `display`, if `rel` may name it.
+priv fn lsp_decl_named(be: LspBackend, rel: str, display: str) -> Option<LspDeclView> {
+    let std_decls = be.std_decls.view_of()
+    let at = lsp_std_lower_bound(std_decls, display)
+    if at < std_decls.len() && std_decls[at].display == display {
+        let d = std_decls[at]
+        return .Some(LspDeclView { display: d.display.clone(), sig: d.sig.clone(), members: d.members.clone() })
+    }
+    for d in be.defs {
+        if d.display != display || d.is_upstream_std || (d.is_private && d.path != rel) { continue }
+        return .Some(LspDeclView { display: d.display.clone(), sig: d.sig.clone(), members: d.members.clone() })
+    }
+    .None
+}
+
+/// Every full name `name` could mean when written in `scope`, nearest first.
+priv fn lsp_name_candidates(scope: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let ns = scope.clone()
+    loop {
+        if ns.len() == 0 { break }
+        out.push("$ns.$name")
+        ns = match k2_last_dot(ns) { .Some(at) => ns[0..at].clone(), .None => "" }
+    }
+    out.push(name.clone())
+    let (head, tail) = match k2_first_dot(name) {
+        .Some(at) => (name[0..at].clone(), name[at..name.len()].clone())
+        .None => (name.clone(), "")
+    }
+    for row: (str, str) in blood.resolve.PRELUDE_ITEMS {
+        if row.0 == head { out.push("${row.1}$tail") }
+    }
+    out
+}
+
+priv fn lsp_decl_in_scope(be: LspBackend, rel: str, scope: str, name: str) -> Option<LspDeclView> {
+    for cand in lsp_name_candidates(scope, name) {
+        if lsp_decl_named(be, rel, cand) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+/// Follows a written type to its full name, keeping an unknown name (a type parameter) as written.
+priv fn lsp_ty_of(be: LspBackend, rel: str, scope: str, self_path: Option<str>, surf: blood.Surface, ty: blood.SurfaceTyId, depth: u32) -> Option<LspTy> {
+    let i = blood.Ordinal.index(ty)
+    if i >= surf.types.len() || depth >= LSP_TYPE_MAX_DEPTH { return .None }
+    let next = depth + 1u32
+    match surf.types[i].kind {
+        .Path { name, args } => {
+            let list: Vec<LspTy> = []
+            for a in args {
+                list.push(lsp_ty_of(be, rel, scope, self_path, surf, a, next) ?? LspTy { head: "" })
+            }
+            let written = if name == "Self" { self_path.clone() ?? return .None } else { name.clone() }
+            if blood.primitive_type(written) is .Some { return .Some(LspTy { head: written }) }
+            let head = match lsp_decl_in_scope(be, rel, scope, written) {
+                .Some(d) => d.display.clone()
+                .None => written
+            }
+            .Some(LspTy { head, args: list })
+        }
+        .View { elem } => lsp_ty_of(be, rel, scope, self_path, surf, elem, next)
+        .Slice { elem } | .Array { elem, .. } => {
+            let e = lsp_ty_of(be, rel, scope, self_path, surf, elem, next) ?? LspTy { head: "" }
+            .Some(LspTy { head: "[]", args: [e] })
+        }
+        .Buf { elem } => {
+            let e = lsp_ty_of(be, rel, scope, self_path, surf, elem, next) ?? LspTy { head: "" }
+            .Some(LspTy { head: "buf", args: [e] })
+        }
+        _ => .None
+    }
+}
+
+/// Parses type text written inside the definition `owner`.
+priv fn lsp_ty_of_text(be: LspBackend, rel: str, owner: str, text: str) -> Option<LspTy> {
+    let surf = (try blood.parse_scoped("const lsp_t: $text = 0", "")).ok() ?? return .None
+    if surf.items.len() == 0 { return .None }
+    let .Const { ty, .. } = surf.items[0].kind else { return .None }
+    lsp_ty_of(be, rel, owner, .Some(owner.clone()), surf, ty, 0u32)
+}
+
+priv fn lsp_fn_shape(be: LspBackend, rel: str, d: LspDeclView) -> Option<LspFnShape> {
+    let surf = (try blood.parse_scoped("${d.sig} {}", "")).ok() ?? return .None
+    if surf.items.len() == 0 { return .None }
+    let .Fn { generics, params, ret, .. } = surf.items[0].kind else { return .None }
+    let owner: str = match k2_last_dot(d.display) { .Some(at) => d.display[0..at].clone(), .None => "" }
+    let self_path: Option<str> = .Some(owner.clone())
+    let shape = LspFnShape { generics: [g.name.clone() for g in generics], params: [], ret: .None }
+    for p in params {
+        shape.params.push(lsp_ty_of(be, rel, owner, self_path, surf, p.ty, 0u32) ?? LspTy { head: "" })
+    }
+    if ret is .Some(r) { shape.ret = lsp_ty_of(be, rel, owner, self_path, surf, r, 0u32) }
+    .Some(shape)
+}
+
+/// Learns type parameters by matching a declared type against a known one.
+priv fn lsp_unify(want: LspTy, have: LspTy, generics: [str], mut bound: Map<str, LspTy>, depth: u32) {
+    if depth >= LSP_TYPE_MAX_DEPTH { return }
+    if generics.any({ g => g == want.head }) {
+        if !bound.contains_str(want.head) { bound.insert(want.head.clone(), have.clone()) }
+        return
+    }
+    if want.head != have.head || want.args.len() != have.args.len() { return }
+    for i in 0u64..want.args.len() { lsp_unify(want.args[i], have.args[i], generics, mut bound, depth + 1u32) }
+}
+
+priv fn lsp_apply_ty(t: LspTy, bound: Map<str, LspTy>, depth: u32) -> LspTy {
+    if depth >= LSP_TYPE_MAX_DEPTH { return t.clone() }
+    if t.args.len() == 0 && bound.get_cloned_str(t.head) is .Some(b) { return b }
+    LspTy { head: t.head.clone(), args: [lsp_apply_ty(a, bound, depth + 1u32) for a in t.args] }
+}
+
+/// The definitions whose functions `value.name(..)` can reach for a value of type `t`.
+priv fn lsp_method_owners(t: LspTy) -> Vec<str> {
+    if t.head == "str" { return ["std.text"] }
+    if t.head == "[]" {
+        return if t.args.len() == 1 && t.args[0].head == "u8" { ["std.slice", "std.bytes"] } else { ["std.slice"] }
+    }
+    if t.head == "buf" { return ["std.buf"] }
+    if blood.primitive_type(t.head) is .Some { return ["std.${t.head}"] }
+    [t.head.clone()]
+}
+
+priv fn lsp_is_method_of(shape: LspFnShape, t: LspTy) -> bool {
+    shape.params.len() > 0 && shape.params[0].head == t.head
+}
+
+/// The type parameters a type declares, from its signature.
+priv fn lsp_type_generics(sig: str) -> Vec<str> {
+    let surf = match try blood.parse_scoped("$sig {}", "") { .Ok(s) => s, .Err(_) => return [] }
+    if surf.items.len() == 0 { return [] }
+    [g.name.clone() for g in surf.items[0].generics]
+}
+
+/// The type written as `text` in the declaration of `t`, with `t`'s arguments filled in.
+priv fn lsp_member_ty(be: LspBackend, rel: str, d: LspDeclView, t: LspTy, text: str) -> Option<LspTy> {
+    let raw = lsp_ty_of_text(be, rel, d.display, text) ?? return .None
+    let names = lsp_type_generics(d.sig)
+    let bound: Map<str, LspTy> = Map.new()
+    for i in 0u64..names.len() {
+        if i < t.args.len() { bound.insert(names[i].clone(), t.args[i].clone()) }
+    }
+    .Some(lsp_apply_ty(raw, bound, 0u32))
+}
+
+priv fn lsp_local_named(hit: LspScopeHit, name: str, before: u64) -> Option<u64> {
+    let i = hit.locals.len()
+    while i > 0 {
+        i -= 1
+        if hit.locals[i].0 == name && hit.locals[i].1.lo < before { return .Some(hit.locals[i].1.lo) }
+    }
+    .None
+}
+
+priv fn lsp_local_ty(be: LspBackend, ty: LspTyper, binder: u64, depth: u32) -> Option<LspTy> {
+    let source = ty.sources.get_cloned(binder) ?? return .None
+    match source {
+        .Written { ty: t } => lsp_ty_of(be, ty.rel, ty.hit.item_ns, ty.hit.self_path, ty.surf, t, 0u32)
+        .Value { expr } => lsp_expr_ty(be, ty, expr, depth)
+        .Element { expr } => {
+            let t = lsp_expr_ty(be, ty, expr, depth) ?? return .None
+            if (t.head == "[]" || t.head == "std.Vec" || t.head == "std.Set") && t.args.len() == 1 { .Some(t.args[0].clone()) } else { .None }
+        }
+        .Matched { expr, pat, field } => {
+            let t = lsp_expr_ty(be, ty, expr, depth) ?? return .None
+            let d = lsp_decl_named(be, ty.rel, t.head) ?? return .None
+            let .Variant { path, fields, .. } = ty.surf.pats[blood.Ordinal.index(pat)].kind else { return .None }
+            let written = fields[field].name
+            let last = lsp_last_segment(if path.starts_with(".") { path[1..path.len()].clone() } else { path.clone() })
+            for m in d.members {
+                if m.kind is .Field && m.name == written { return lsp_member_ty(be, ty.rel, d, t, m.text) }
+                if m.kind is .Variant && m.name == last {
+                    for i in 0u64..m.payload.len() {
+                        if m.payload[i].0 == written || (i == field && (written == "" || written == "$i")) {
+                            return lsp_member_ty(be, ty.rel, d, t, m.payload[i].1)
+                        }
+                    }
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// The type of calling `path`, or of naming it when it is a constant or a variant.
+priv fn lsp_path_ty(be: LspBackend, ty: LspTyper, path: str, called: bool) -> Option<LspTy> {
+    if lsp_decl_in_scope(be, ty.rel, ty.hit.item_ns, path) is .Some(d) {
+        let tag = lsp_sig_tag(d.sig)
+        if called && tag == "fn" { return (lsp_fn_shape(be, ty.rel, d) ?? return .None).ret }
+        if tag == "const" {
+            let surf = (try blood.parse_scoped("${d.sig} = 0", "")).ok() ?? return .None
+            if surf.items.len() == 0 { return .None }
+            let .Const { ty: t, .. } = surf.items[0].kind else { return .None }
+            return lsp_ty_of(be, ty.rel, d.display, .None, surf, t, 0u32)
+        }
+        return .None
+    }
+    let at = k2_last_dot(path) ?? return .None
+    let d = lsp_decl_in_scope(be, ty.rel, ty.hit.item_ns, path[0..at]) ?? return .None
+    let last = path[at + 1..path.len()]
+    for m in d.members {
+        if m.kind is .Variant && m.name == last { return .Some(LspTy { head: d.display.clone() }) }
+    }
+    .None
+}
+
+priv fn lsp_member_call_ty(be: LspBackend, ty: LspTyper, recv: LspTy, member: str) -> Option<LspTy> {
+    if member == "clone" { return .Some(recv.clone()) }
+    for owner in lsp_method_owners(recv) {
+        let d = lsp_decl_named(be, ty.rel, "$owner.$member") ?? continue
+        let shape = lsp_fn_shape(be, ty.rel, d) ?? continue
+        if !lsp_is_method_of(shape, recv) { continue }
+        let bound: Map<str, LspTy> = Map.new()
+        lsp_unify(shape.params[0], recv, shape.generics.view_of(), mut bound, 0u32)
+        let ret = shape.ret ?? return .None
+        return .Some(lsp_apply_ty(ret, bound, 0u32))
+    }
+    .None
+}
+
+/// The value inside an `Option` or `Result`; any other type is what a failing call returns.
+priv fn lsp_unwrapped(t: LspTy) -> LspTy {
+    if (t.head == "std.Option" || t.head == "std.Result") && t.args.len() > 0 { t.args[0].clone() } else { t.clone() }
+}
+
+/// The dotted path `eid` spells, unless it starts at a local.
+priv fn lsp_expr_path(ty: LspTyper, eid: blood.SurfaceExprId) -> Option<str> {
+    let i = blood.Ordinal.index(eid)
+    if i >= ty.surf.exprs.len() { return .None }
+    if ty.surf.exprs[i].kind is .Applied { base, .. } { return lsp_expr_path(ty, base) }
+    let parts = blood.resolve.segments(ty.surf, eid) ?? return .None
+    if lsp_local_named(ty.hit, parts[0], ty.surf.exprs[i].span.lo.to_u64() + 1) is .Some { return .None }
+    let path = std.text.join(parts, ".")
+    if parts[0] != "Self" { return .Some(path) }
+    let own = ty.hit.self_path ?? return .None
+    .Some("$own${path[4..path.len()]}")
+}
+
+priv fn lsp_expr_ty(be: LspBackend, ty: LspTyper, eid: blood.SurfaceExprId, depth: u32) -> Option<LspTy> {
+    let i = blood.Ordinal.index(eid)
+    if i >= ty.surf.exprs.len() || depth >= LSP_TYPE_MAX_DEPTH { return .None }
+    let expr = ty.surf.exprs[i]
+    let next = depth + 1u32
+    match expr.kind {
+        .Lit { spelling } => if spelling.starts_with("\"") { .Some(LspTy { head: "str" }) } else { .None }
+        .Format { .. } => .Some(LspTy { head: "str" })
+        .Path { name } => match lsp_local_named(ty.hit, name, expr.span.lo.to_u64()) {
+            .Some(binder) => lsp_local_ty(be, ty, binder, next)
+            .None => lsp_path_ty(be, ty, name, false)
+        }
+        .Field { base, name } => {
+            if lsp_expr_path(ty, eid) is .Some(path) { return lsp_path_ty(be, ty, path, false) }
+            let t = lsp_expr_ty(be, ty, base, next) ?? return .None
+            let d = lsp_decl_named(be, ty.rel, t.head) ?? return .None
+            for m in d.members {
+                if m.kind is .Field && m.name == name { return lsp_member_ty(be, ty.rel, d, t, m.text) }
+            }
+            .None
+        }
+        .Call { callee, .. } => lsp_path_ty(be, ty, lsp_expr_path(ty, callee) ?? return .None, true)
+        .DotCall { recv, member, .. } => {
+            if lsp_expr_path(ty, recv) is .Some(path) { return lsp_path_ty(be, ty, "$path.$member", true) }
+            lsp_member_call_ty(be, ty, lsp_expr_ty(be, ty, recv, next) ?? return .None, member)
+        }
+        .Construct { head, .. } => {
+            let path = lsp_expr_path(ty, head) ?? return .None
+            match lsp_decl_in_scope(be, ty.rel, ty.hit.item_ns, path) {
+                .Some(d) => .Some(LspTy { head: d.display.clone() })
+                .None => lsp_path_ty(be, ty, path, false)
+            }
+        }
+        .Propagate { operand } | .Default { operand, .. } => .Some(lsp_unwrapped(lsp_expr_ty(be, ty, operand, next) ?? return .None))
+        .Move { value } => lsp_expr_ty(be, ty, value, next)
+        .Index { base, .. } => {
+            let t = lsp_expr_ty(be, ty, base, next) ?? return .None
+            if (t.head == "[]" || t.head == "std.Vec") && t.args.len() == 1 { .Some(t.args[0].clone()) } else { .None }
+        }
+        .ByteSlice { base, .. } => {
+            let t = lsp_expr_ty(be, ty, base, next) ?? return .None
+            if t.head == "std.Vec" { .Some(LspTy { head: "[]", args: t.args.clone() }) } else { .Some(t) }
+        }
+        .List { items } => {
+            let e: Option<LspTy> = if items.len() > 0 { lsp_expr_ty(be, ty, items[0], next) } else { .None }
+            .Some(LspTy { head: "std.Vec", args: [e ?? LspTy { head: "" }] })
+        }
+        .Block { tail: .Some(t), .. } => lsp_expr_ty(be, ty, t, next)
+        .If { then_branch, .. } => lsp_expr_ty(be, ty, then_branch, next)
+        _ => .None
+    }
+}
+
+/// The closing brackets `text` still owes, or `.None` when the name at its end is inside a string
+/// or a comment.
+priv fn lsp_owed_closers(text: str) -> Option<str> {
+    let docs: Vec<blood.SurfaceDoc> = []
+    let toks = (try blood.lex_for_parse_docs(text, mut docs)).ok() ?? return .None
+    let open: Vec<str> = []
+    let last_word = 0u64
+    for t in toks {
+        match t.kind {
+            .Word => last_word = t.span.hi.to_u64()
+            .Punct { p } => match p {
+                .LParen => open.push(")")
+                .LBrace => open.push("}")
+                .LBracket => open.push("]")
+                .RParen | .RBrace | .RBracket => { let _ = open.pop() ?? "" }
+                _ => ()
+            }
+            _ => ()
+        }
+    }
+    if last_word != text.len() { return .None }
+    open.reverse()
+    .Some(std.text.join(open, " "))
+}
+
+priv fn lsp_parse_at(be: LspBackend, rel: str, text: str, at: u64) -> Option<LspCursorParse> {
+    let surf = (try blood.resolve.parse_for_path(rel, text)).ok() ?? return .None
+    let ctx = LspNavCtx {
+        origin: LspNavOrigin { rel: rel.clone(), pkg: "" },
+        raw: std.bytes.of_str(text),
+        resolver: be.types,
+        probe: .Some(LspScopeProbe { at }),
+    }
+    for it in surf.items { lsp_nav_walk_item(mut ctx, surf, surf.ns, it, false, 0u32) }
+    let .Some(probe) = std.mem.take(mut ctx.probe) else { return .None }
+    let LspScopeProbe { hit, sources, .. } = move probe
+    .Some(LspCursorParse { surf, hit, sources })
+}
+
+/// Parses `text` with a name in place of `word_lo..word_hi`. The outer `.None` means the cursor is
+/// in a string or a comment.
+priv fn lsp_parse_cursor(be: LspBackend, rel: str, text: str, word_lo: u64, word_hi: u64) -> Option<Option<LspCursorParse>> {
+    let head = "${text[0..word_lo]}$LSP_CURSOR_NAME"
+    let at = head.len()
+    let owed = lsp_owed_closers(head)
+    let best = lsp_parse_at(be, rel, "$head${text[word_hi..text.len()]}", at)
+    if best is .Some(p) && p.hit is .Some { return .Some(best) }
+    let closers = owed ?? return .None
+    for tail in [" $closers", " {} $closers"] {
+        let tried = lsp_parse_at(be, rel, "$head$tail", at)
+        if tried is .Some(p) && p.hit is .Some { return .Some(tried) }
+        if best is .None { best = tried }
+    }
+    .Some(best)
+}
+
+/// The dotted name that ends at byte `end`, read backwards.
+priv fn lsp_path_before(raw: [u8], end: u64) -> str {
+    let lo = end
+    while lo > 0 && (lsp_is_ident_byte(raw[lo - 1]) || raw[lo - 1] == '.') { lo -= 1 }
+    while lo < end && raw[lo] == '.' { lo += 1 }
+    std.bytes.to_str(raw[lo..end]) ?? ""
+}
+
+/// The namespace in force at byte `upto`, from the last `namespace` line before it.
+priv fn lsp_text_ns(text: str, upto: u64) -> str {
+    let ns = ""
+    for line in text[0..upto].clone().split("\n") {
+        if !line.starts_with("namespace ") { continue }
+        ns = std.text.trim(line[10..line.len()].clone()).trim_matches(";")
+    }
+    ns
+}
+
+priv fn lsp_propose(mut out: LspProposals, label: str, kind: u32, detail: str, rank: u32) {
+    if label.len() == 0 || label.contains(" ") || label.contains("_for_") { return }
+    let low = std.text.lower(label)
+    let word = std.text.lower(out.word)
+    if !low.contains(word) || !out.seen.insert(label.clone()) { return }
+    let near: u32 = if low.starts_with(word) { 0 } else { 1 }
+    out.items.push(blood.lsp.CompletionItem {
+        label: label.clone(),
+        kind,
+        detail: if detail == "" { .None } else { .Some(detail.clone()) },
+        sort_text: "$near$rank$label",
+        text_edit: blood.lsp.TextEdit { range: out.range, new_text: label.clone() },
+    })
+}
+
+/// Proposes the next name after `prefix` in `display`: the definition itself, or the namespace it
+/// is in.
+priv fn lsp_propose_under(mut out: LspProposals, prefix: str, display: str, sig: str, rank: u32) {
+    if !display.starts_with(prefix) { return }
+    let rest = display[prefix.len()..display.len()].clone()
+    match k2_first_dot(rest) {
+        .Some(at) => lsp_propose(mut out, rest[0..at].clone(), blood.lsp.COMPLETION_MODULE, "", rank)
+        .None => lsp_propose(mut out, rest, lsp_completion_kind(lsp_sig_tag(sig)), sig, rank)
+    }
+}
+
+priv fn lsp_completes_def(d: LspDefInfo) -> bool {
+    !d.is_upstream_std && d.has_span && d.tag != "impl" && d.tag != "test"
+}
+
+/// Proposes every name directly under `base`, exact definitions before the namespaces they share a
+/// name with.
+priv fn lsp_propose_path(be: LspBackend, mut out: LspProposals, rel: str, base: str) {
+    let prefix = "$base."
+    if lsp_decl_named(be, rel, base) is .Some(d) {
+        for m in d.members {
+            match m.kind {
+                .Variant => lsp_propose(mut out, m.name, blood.lsp.COMPLETION_ENUM_MEMBER, m.text, 0u32)
+                .Op => lsp_propose(mut out, m.name, blood.lsp.COMPLETION_METHOD, m.text, 0u32)
+                .Field => ()
+            }
+        }
+    }
+    for exact in [true, false] {
+        for d in be.defs {
+            if !lsp_completes_def(d) || (d.is_private && d.path != rel) || !d.display.starts_with(prefix) { continue }
+            if exact == !d.display[prefix.len()..d.display.len()].contains(".") { lsp_propose_under(mut out, prefix, d.display, d.sig, 1u32) }
+        }
+        let decls = be.std_decls.view_of()
+        let i = lsp_std_lower_bound(decls, prefix)
+        while i < decls.len() && decls[i].display.starts_with(prefix) {
+            if exact == !decls[i].display[prefix.len()..decls[i].display.len()].contains(".") {
+                lsp_propose_under(mut out, prefix, decls[i].display, decls[i].sig, 1u32)
+            }
+            i += 1
+        }
+    }
+}
+
+/// Proposes the fields and methods of a value of type `t`.
+priv fn lsp_propose_members(be: LspBackend, mut out: LspProposals, rel: str, ns: str, t: LspTy) {
+    if lsp_decl_named(be, rel, t.head) is .Some(d) {
+        let home: str = match k2_last_dot(d.display) { .Some(at) => d.display[0..at].clone(), .None => "" }
+        for m in d.members {
+            if m.kind is .Field && (!m.is_private || home == ns) {
+                lsp_propose(mut out, m.name, blood.lsp.COMPLETION_FIELD, m.text, 0u32)
+            }
+        }
+    }
+    for owner in lsp_method_owners(t) {
+        let prefix = "$owner."
+        let found: Vec<LspDeclView> = []
+        for d in be.defs {
+            if d.tag != "fn" || !lsp_completes_def(d) || (d.is_private && d.path != rel) || !d.display.starts_with(prefix) { continue }
+            found.push(LspDeclView { display: d.display.clone(), sig: d.sig.clone(), members: [] })
+        }
+        let decls = be.std_decls.view_of()
+        let i = lsp_std_lower_bound(decls, prefix)
+        while i < decls.len() && decls[i].display.starts_with(prefix) {
+            found.push(LspDeclView { display: decls[i].display.clone(), sig: decls[i].sig.clone(), members: [] })
+            i += 1
+        }
+        for d in found {
+            let name = d.display[prefix.len()..d.display.len()].clone()
+            if name.contains(".") || !std.text.lower(name).contains(std.text.lower(out.word)) { continue }
+            let shape = lsp_fn_shape(be, rel, d) ?? continue
+            if lsp_is_method_of(shape, t) { lsp_propose(mut out, name, blood.lsp.COMPLETION_METHOD, d.sig, 1u32) }
+        }
+    }
+}
+
+/// Proposes what a bare name can mean: locals, the namespace's own names, the prelude, top-level
+/// namespaces and keywords.
+priv fn lsp_propose_scope(be: LspBackend, mut out: LspProposals, rel: str, ns: str, parsed: Option<LspCursorParse>) {
+    if parsed is .Some(p) && p.hit is .Some(hit) {
+        let typer = LspTyper { surf: p.surf.clone(), hit: hit.clone(), sources: p.sources.clone(), rel: rel.clone() }
+        let i = hit.locals.len()
+        while i > 0 {
+            i -= 1
+            let detail = match lsp_local_ty(be, typer, hit.locals[i].1.lo, 0u32) { .Some(t) => lsp_ty_text(t), .None => "" }
+            lsp_propose(mut out, hit.locals[i].0, blood.lsp.COMPLETION_VARIABLE, detail, 0u32)
+        }
+    }
+    let prefix = if ns == "" { "" } else { "$ns." }
+    for d in be.defs {
+        if !lsp_completes_def(d) || !d.display.starts_with(prefix) { continue }
+        if d.is_private && d.path != rel && d.container_name != .Some(ns.clone()) { continue }
+        if ns != "" || !d.display.contains(".") { lsp_propose_under(mut out, prefix, d.display, d.sig, 1u32) }
+    }
+    for row: (str, str) in blood.resolve.PRELUDE_ITEMS {
+        if lsp_decl_named(be, rel, row.1) is .Some(d) {
+            lsp_propose(mut out, row.0, lsp_completion_kind(lsp_sig_tag(d.sig)), d.sig, 2u32)
+        }
+    }
+    for d in be.defs {
+        if !lsp_completes_def(d) || (d.is_private && d.path != rel) { continue }
+        if k2_first_dot(d.display) is .Some(at) { lsp_propose(mut out, d.display[0..at].clone(), blood.lsp.COMPLETION_MODULE, "", 3u32) }
+    }
+    lsp_propose(mut out, "std", blood.lsp.COMPLETION_MODULE, "", 3u32)
+    for k in LSP_KEYWORDS { lsp_propose(mut out, k, blood.lsp.COMPLETION_KEYWORD, "", 4u32) }
+}
+
+priv fn lsp_ty_text(t: LspTy) -> str {
+    let args = std.text.join([lsp_ty_text(a) for a in t.args], ", ")
+    if t.head == "[]" { "[$args]" } else if t.args.len() == 0 { t.head.clone() } else { "${t.head}<$args>" }
+}
+
+priv fn lsp_complete(be: LspBackend, doc: blood.lsp.OpenDoc, offset: u64) -> blood.lsp.CompletionList needs { std.sys.Fs } {
+    let none = blood.lsp.CompletionList { is_incomplete: false, items: [] }
+    let raw: [u8] = doc.text
+    if offset > raw.len() { return none }
+    let word_lo = offset
+    while word_lo > 0 && lsp_is_ident_byte(raw[word_lo - 1]) { word_lo -= 1 }
+    let word_hi = offset
+    while word_hi < raw.len() && lsp_is_ident_byte(raw[word_hi]) { word_hi += 1 }
+    if word_lo < offset && std.text.is_ascii_digit(raw[word_lo]) { return none }
+    let rel = lsp_rel_path(be.cfg.root, doc.uri) ?? ""
+    let parsed = lsp_parse_cursor(be, rel, doc.text, word_lo, word_hi) ?? return none
+    let ns: str = match parsed {
+        .Some(LspCursorParse { hit: .Some(h), .. }) => h.item_ns.clone()
+        _ => lsp_text_ns(doc.text, word_lo)
+    }
+    let out = LspProposals {
+        word: doc.text[word_lo..offset].clone(),
+        range: blood.lsp.ByteSpan.new(word_lo, offset).to_range(doc.index, doc.text, be.encoding),
+    }
+    let after_dot = word_lo > 0 && raw[word_lo - 1] == '.' && !(word_lo > 1 && raw[word_lo - 2] == '.')
+    if !after_dot {
+        lsp_propose_scope(be, mut out, rel, ns, parsed)
+    } else {
+        let path: Option<str> = .None
+        let recv_ty: Option<LspTy> = .None
+        match parsed {
+            .Some(LspCursorParse { surf, hit: .Some(hit), sources }) => {
+                let typer = LspTyper { surf: surf.clone(), hit: hit.clone(), sources: sources.clone(), rel: rel.clone() }
+                let recv: Option<blood.SurfaceExprId> = match surf.exprs[blood.Ordinal.index(hit.expr)].kind {
+                    .Field { base, .. } => .Some(base)
+                    .DotCall { recv, .. } => .Some(recv)
+                    _ => .None
+                }
+                if recv is .Some(r) {
+                    path = lsp_expr_path(typer, r)
+                    if path is .None || lsp_path_ty(be, typer, path ?? "", false) is .Some { recv_ty = lsp_expr_ty(be, typer, r, 0u32) }
+                }
+            }
+            _ => {
+                let written = lsp_path_before(raw, word_lo - 1)
+                if written != "" { path = .Some(written) }
+            }
+        }
+        if recv_ty is .Some(t) {
+            lsp_propose_members(be, mut out, rel, ns, t)
+        } else if path is .Some(p) {
+            for base in lsp_name_candidates(ns, p) { lsp_propose_path(be, mut out, rel, base) }
+        }
+    }
+    out.items.sort_by({ a, b => std.text.cmp(a.sort_text, b.sort_text) })
+    let cut = out.items.len() > blood.lsp.COMPLETION_CAP
+    if cut { out.items.truncate(blood.lsp.COMPLETION_CAP) }
+    blood.lsp.CompletionList { is_incomplete: cut, items: out.items }
+}

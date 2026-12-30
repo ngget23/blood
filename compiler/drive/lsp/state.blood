@@ -68,6 +68,38 @@ priv struct LspDefInfo {
     priv selection_span: blood.lsp.ByteSpan
     priv parent_def_index: Option<u64> = .None
     priv container_name: Option<str> = .None
+    priv is_private: bool = false
+    /// Fields, variants or operations, for completion after a dot.
+    priv members: Vec<LspMember> = []
+}
+
+@derive(Copy, Eq)
+priv enum LspMemberKind { Field, Variant, Op }
+
+/// A field, variant or operation of a type, with its written type or signature.
+priv struct LspMember {
+    priv name: str
+    priv kind: LspMemberKind
+    priv text: str
+    priv is_private: bool = false
+    /// A variant's payload, as `(name, written type)`.
+    priv payload: Vec<(str, str)> = []
+}
+
+/// One public `std` definition, as completion shows it.
+priv struct LspStdDecl {
+    priv display: str
+    priv sig: str
+    priv members: Vec<LspMember> = []
+}
+
+/// One written use of a workspace definition: an expression's span in the file it was indexed from.
+@derive(Copy)
+priv struct LspDefUse {
+    priv in_def: u32
+    priv target: u32
+    priv lo: u32
+    priv len: u32
 }
 
 /// Resolved `std` trait metadata: its nominal origin, store ordinal, display name, and visibility.
@@ -121,6 +153,9 @@ priv struct LspBackend {
     priv std_stamp: str = ""
     priv std_lib: QueryStd = QueryStd { frozen: true }
     priv std_cache: Option<LspStdCache> = .None
+    /// Public `std` definitions sorted by name, read by the first completion under `std_decls_key`.
+    priv std_decls: Vec<LspStdDecl> = []
+    priv std_decls_key: blood_core.ContentDigest = blood_core.ContentDigest.zero()
     priv last_std: LspLastStd = .Unknown
     /// In-memory discovery and file-stat cache reused across refreshes (never written to `--db`).
     priv stats: StatCacheV3 = StatCacheV3 {}
@@ -144,6 +179,8 @@ priv struct LspBackend {
     /// `LspDefInfo.def_index` (index into `defs`) and populated only for loaded open-document
     /// definitions so closed definitions do not pay an inline `Map` header.
     priv expr_targets: Map<u64, Map<u32, u64>> = Map.new()
+    priv uses: Vec<LspDefUse> = []
+    priv types: LspTypeResolver = LspTypeResolver {}
     priv has_indexed: bool = false
 }
 
@@ -160,6 +197,8 @@ priv fn lsp_reset_std(mut be: LspBackend) {
     be.std_stamp = ""
     be.std_lib = QueryStd { frozen: true }
     be.std_cache = .None
+    be.std_decls = []
+    be.std_decls_key = blood_core.ContentDigest.zero()
     if !be.has_indexed { be.last_std = .Unknown }
 }
 

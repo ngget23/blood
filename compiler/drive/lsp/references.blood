@@ -1,0 +1,264 @@
+/// Find references and rename for `blood lsp`.
+///
+/// References to a local or parameter are complete. References to a definition cover every place
+/// the index resolved: written names in the whole workspace, and `value.method()` calls in open
+/// files only. That gap is why rename changes locals and parameters and nothing else: a rename
+/// that misses a call breaks the program.
+namespace blood.drive;
+
+/// A local's declaration and uses in one document, sorted by position.
+priv struct LspLocalUses {
+    binder: blood.lsp.ByteSpan
+    uses: Vec<blood.lsp.ByteSpan>
+    name: str
+}
+
+/// The `(use, binder)` pairs of every local in `text`, or `.None` when it does not parse.
+priv fn lsp_local_links(be: LspBackend, rel: str, text: str) -> Option<Vec<(blood.lsp.ByteSpan, blood.lsp.ByteSpan)>> {
+    if (try blood.resolve.parse_for_path(rel, text)).is_err() { return .None }
+    let nav = lsp_build_doc_nav(LspNavOrigin { rel: rel.clone(), pkg: "" }, text, be.types)
+    let out: Vec<(blood.lsp.ByteSpan, blood.lsp.ByteSpan)> = []
+    for s in nav.spans {
+        if s.target is .Local { span } { out.push((s.span, span)) }
+    }
+    .Some(out)
+}
+
+/// The local whose declaration or use touches `offset`.
+priv fn lsp_local_at(be: LspBackend, rel: str, text: str, offset: u64) -> Option<LspLocalUses> {
+    let links = lsp_local_links(be, rel, text) ?? return .None
+    let binder: blood.lsp.ByteSpan = for l in links {
+        if l.0.touches(offset) || l.1.touches(offset) { break l.1 }
+    } else { return .None }
+    let uses: Vec<blood.lsp.ByteSpan> = [l.0 for l in links if l.1 == binder && l.0 != binder]
+    .Some(LspLocalUses { binder, uses, name: text[binder.lo..binder.hi].clone() })
+}
+
+/// The definition named at `offset`: the one a use resolves to, or the one declared there.
+priv fn lsp_def_at(be: LspBackend, doc: blood.lsp.OpenDoc, rel: str, offset: u64) -> Option<u64> {
+    let snap = be.snapshots.get_cloned(doc.uri) ?? return .None
+    if snap.text != doc.text { return .None }
+    for di in be.defs_by_path.get_cloned_str(rel) ?? [] {
+        if be.defs[di].selection_span.touches(offset) { return .Some(di) }
+    }
+    let by_expr: Option<(blood.lsp.ByteSpan, u64)> = match snap.index.lookup(offset) {
+        .Some(hit) => match lsp_resolve_target(be, hit, true) { .Some(ti) => .Some((hit.span, ti)), .None => .None }
+        .None => .None
+    }
+    let by_nav: Option<(blood.lsp.ByteSpan, u64)> = match lsp_lookup_nav(be, doc.uri, offset) {
+        .Some(LspNavSpan { span, target: .Def { def_index } }) => .Some((span, def_index))
+        _ => .None
+    }
+    match (by_expr, by_nav) {
+        (.Some(e), .Some(n)) => .Some(if n.0.len() < e.0.len() { n.1 } else { e.1 })
+        (.Some(e), .None) => .Some(e.1)
+        (.None, .Some(n)) => .Some(n.1)
+        (.None, .None) => .None
+    }
+}
+
+/// The name inside each expression that spells one, keyed by the expression's span.
+priv fn lsp_name_spans(surf: blood.Surface) -> Map<(u32, u32), blood.lsp.ByteSpan> {
+    let out: Map<(u32, u32), blood.lsp.ByteSpan> = Map.new()
+    for e in surf.exprs {
+        let named: Option<(u64, str)> = match e.kind {
+            .Path { name } => .Some((e.span.hi.to_u64(), lsp_last_segment(name)))
+            .Field { name, .. } => .Some((e.span.hi.to_u64(), name.clone()))
+            .DotCall { member, member_hi, .. } => .Some((member_hi.to_u64(), member.clone()))
+            .Call { callee, .. } | .Construct { head: callee, .. } | .Applied { base: callee, .. } => {
+                let ci = blood.Ordinal.index(callee)
+                if ci >= surf.exprs.len() { continue }
+                match surf.exprs[ci].kind {
+                    .Path { name } => .Some((surf.exprs[ci].span.hi.to_u64(), lsp_last_segment(name)))
+                    .Field { name, .. } => .Some((surf.exprs[ci].span.hi.to_u64(), name.clone()))
+                    _ => .None
+                }
+            }
+            _ => .None
+        }
+        let .Some((hi, name)) = named else { continue }
+        if hi >= name.len() { out.insert((e.span.lo, e.span.hi), blood.lsp.ByteSpan.new(hi - name.len(), hi)) }
+    }
+    out
+}
+
+priv fn lsp_find_references(be: LspBackend, doc: blood.lsp.OpenDoc, offset: u64, with_declaration: bool) -> Vec<blood.lsp.Location> needs { std.sys.Fs } {
+    if !be.has_indexed { return [] }
+    let rel = lsp_rel_path(be.cfg.root, doc.uri) ?? ""
+    if lsp_local_at(be, rel, doc.text, offset) is .Some(local) {
+        let spans = local.uses.clone()
+        if with_declaration { spans.push(local.binder) }
+        spans.sort_by({ a, b => a.lo.cmp(b.lo) })
+        return [blood.lsp.Location { uri: doc.uri.clone(), range: s.to_range(doc.index, doc.text, be.encoding) } for s in spans]
+    }
+    let target = lsp_def_at(be, doc, rel, offset) ?? return []
+    let want = be.defs[target]
+    if want.is_upstream_std { return [] }
+    let uri_by_rel = lsp_open_uri_by_rel(be)
+    let rels: Vec<str> = [r.clone() for r in be.defs_by_path.keys_view()]
+    rels.sort()
+    let out: Vec<blood.lsp.Location> = []
+    for r in rels {
+        let open_uri = uri_by_rel.get_cloned_str(r)
+        let (text, _) = lsp_verified_baseline(be, r, if open_uri is .Some { .Open } else { .Closed }) ?? continue
+        if !text.contains(lsp_last_segment(want.name)) { continue }
+        // An open file with edits the index has not seen would get positions from the old text.
+        if open_uri is .Some(u) && be.open_docs.get_view_str(u) is .Some(live) && live.text != text { continue }
+        let surf = (try blood.resolve.parse_for_path(r, text)).ok() ?? continue
+        let names = lsp_name_spans(surf)
+        let spans: Vec<blood.lsp.ByteSpan> = []
+        for u in be.uses {
+            if u.target.to_u64() != target || be.defs[u.in_def.to_u64()].path != r { continue }
+            if names.get_cloned((u.lo, u.lo + u.len)) is .Some(sp) { spans.push(sp) }
+        }
+        let nav = lsp_build_doc_nav(LspNavOrigin { rel: r.clone(), pkg: "" }, text, be.types)
+        for s in nav.spans {
+            if s.target is .Def { def_index } && def_index == target {
+                spans.push(blood.lsp.ByteSpan.new(s.span.hi - lsp_last_segment(want.name).len(), s.span.hi))
+            }
+        }
+        if with_declaration && want.path == r && want.has_span { spans.push(want.selection_span) }
+        spans.sort_by({ a, b => a.lo.cmp(b.lo) })
+        let uri = lsp_uri_for_rel(be, uri_by_rel, r) ?? continue
+        let index = blood.lsp.LineIndex.build(text)
+        let last: Option<blood.lsp.ByteSpan> = .None
+        for sp in spans {
+            if last == .Some(sp) { continue }
+            last = .Some(sp)
+            if !(text[sp.lo..sp.hi] == lsp_last_segment(want.name)) && sp != want.selection_span { continue }
+            out.push(blood.lsp.Location { uri: uri.clone(), range: sp.to_range(index, text, be.encoding) })
+        }
+    }
+    out
+}
+
+priv fn lsp_prepare_rename(be: LspBackend, doc: blood.lsp.OpenDoc, offset: u64) -> Option<blood.lsp.Range> needs { std.sys.Fs } {
+    let rel = lsp_rel_path(be.cfg.root, doc.uri) ?? ""
+    let local = lsp_local_at(be, rel, doc.text, offset) ?? return .None
+    if local.binder.touches(offset) { return .Some(local.binder.to_range(doc.index, doc.text, be.encoding)) }
+    for u in local.uses {
+        if u.touches(offset) { return .Some(u.to_range(doc.index, doc.text, be.encoding)) }
+    }
+    .None
+}
+
+priv fn lsp_is_plain_name(name: str) -> bool {
+    let docs: Vec<blood.SurfaceDoc> = []
+    let toks = (try blood.lex_for_parse_docs(name, mut docs)).ok() ?? return false
+    toks.len() >= 1 && toks[0].kind is .Word && toks[0].span.hi.to_u64() == name.len() && toks[0].span.lo == 0 && name != "_"
+}
+
+/// Where `T { name }` is short for `T { name: name }`, so that a rename keeps the field's name.
+priv fn lsp_shorthand_starts(surf: blood.Surface) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for e in surf.exprs {
+        let .Construct { fields, .. } = e.kind else { continue }
+        for f in fields {
+            let i = blood.Ordinal.index(f.value)
+            if f.shorthand && i < surf.exprs.len() { let _ = out.insert(surf.exprs[i].span.lo.to_u64()) }
+        }
+    }
+    for p in surf.pats {
+        let .Variant { fields, .. } = p.kind else { continue }
+        for f in fields {
+            let i = blood.Ordinal.index(f.pat)
+            if f.shorthand && i < surf.pats.len() { let _ = out.insert(surf.pats[i].span.lo.to_u64()) }
+        }
+    }
+    out
+}
+
+/// Whether `name` is also written where the scope walk does not look: another alternative of an
+/// `A | B` pattern, or a `from` clause.
+priv fn lsp_has_hidden_use(surf: blood.Surface, name: str) -> bool {
+    for p in surf.pats {
+        let .Or { alts } = p.kind else { continue }
+        for a in alts {
+            let i = blood.Ordinal.index(a)
+            if i >= surf.pats.len() { continue }
+            match surf.pats[i].kind {
+                .Name { path } => if path == name { return true }
+                .Variant { fields, .. } => for f in fields {
+                    let fi = blood.Ordinal.index(f.pat)
+                    if fi < surf.pats.len() && !(surf.pats[fi].kind is .Wildcard | .Lit { .. }) { return true }
+                }
+                .Wildcard | .Lit { .. } => ()
+                _ => return true
+            }
+        }
+    }
+    for it in surf.items {
+        if it.from_clause is .Some(names) && names.any({ n => n == name }) { return true }
+    }
+    for it in surf.members {
+        if it.from_clause is .Some(names) && names.any({ n => n == name }) { return true }
+    }
+    for t in surf.types {
+        if t.kind is .Closure { from_clause: .Some(names), .. } && names.any({ n => n == name }) { return true }
+    }
+    false
+}
+
+/// Renames the local or parameter at `offset`, then checks that every local in the new text still
+/// means what it meant.
+priv fn lsp_rename_local(be: LspBackend, doc: blood.lsp.OpenDoc, offset: u64, new_name: str) -> blood.lsp.RenameOutcome needs { std.sys.Fs } {
+    let rel = lsp_rel_path(be.cfg.root, doc.uri) ?? ""
+    if !lsp_is_plain_name(new_name) { return .Refused { reason: "`$new_name` is not a name" } }
+    let .Ok(surf) = (try blood.resolve.parse_for_path(rel, doc.text)) else {
+        return .Refused { reason: "fix the syntax errors in this file first" }
+    }
+    let .Some(local) = lsp_local_at(be, rel, doc.text, offset) else {
+        return .Refused { reason: "only local variables and parameters can be renamed" }
+    }
+    if lsp_has_hidden_use(surf, local.name) {
+        return .Refused { reason: "`${local.name}` is also in a `from` clause or an `|` pattern, which rename does not follow" }
+    }
+    let shorthand = lsp_shorthand_starts(surf)
+    let spans = local.uses.clone()
+    spans.push(local.binder)
+    spans.sort_by({ a, b => a.lo.cmp(b.lo) })
+    let edits: Vec<blood.lsp.TextEdit> = []
+    let after = ""
+    let at = 0u64
+    let shifts: Vec<(u64, u64)> = []
+    for sp in spans {
+        if !(doc.text[sp.lo..sp.hi] == local.name) { return .Refused { reason: "`${local.name}` is written in a form rename does not follow" } }
+        let field = if shorthand.contains(sp.lo) { "${local.name}: " } else { "" }
+        after = "$after${doc.text[at..sp.lo]}$field"
+        shifts.push((sp.lo, after.len()))
+        after = "$after$new_name"
+        at = sp.hi
+        edits.push(blood.lsp.TextEdit { range: sp.to_range(doc.index, doc.text, be.encoding), new_text: "$field$new_name" })
+    }
+    after = "$after${doc.text[at..doc.text.len()]}"
+    if !lsp_same_links(be, rel, doc.text, after, shifts, local.name.len(), new_name.len()) {
+        return .Refused { reason: "`$new_name` would change what another name here refers to" }
+    }
+    let changes: Map<str, Vec<blood.lsp.TextEdit>> = Map.new()
+    changes.insert(doc.uri.clone(), edits)
+    .Edits { edit: blood.lsp.WorkspaceEdit { changes } }
+}
+
+/// Where byte `pos` of the old text is in the new one.
+priv fn lsp_moved(shifts: Vec<(u64, u64)>, pos: u64, old_len: u64, new_len: u64) -> u64 {
+    let out = pos
+    for s in shifts {
+        if s.0 == pos { return s.1 }
+        if s.0 > pos { break }
+        out = s.1 + new_len + (pos - s.0 - old_len)
+    }
+    out
+}
+
+/// Whether the locals of `after` link up exactly as in `before`. `shifts` gives each renamed
+/// name's old and new position.
+priv fn lsp_same_links(be: LspBackend, rel: str, before: str, after: str, shifts: Vec<(u64, u64)>, old_len: u64, new_len: u64) -> bool {
+    let old = lsp_local_links(be, rel, before) ?? return false
+    let new = lsp_local_links(be, rel, after) ?? return false
+    if old.len() != new.len() { return false }
+    for i in 0u64..old.len() {
+        if new[i].0.lo != lsp_moved(shifts, old[i].0.lo, old_len, new_len) { return false }
+        if new[i].1.lo != lsp_moved(shifts, old[i].1.lo, old_len, new_len) { return false }
+    }
+    true
+}

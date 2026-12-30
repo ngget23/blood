@@ -68,6 +68,10 @@ priv fn null_reply(move action: LspAction) -> LspReply {
         .Definition { id, token, .. } => .Definition { id, result: .None, token },
         .DocumentSymbols { id, token, .. } => .DocumentSymbols { id, result: [], token },
         .WorkspaceSymbols { id, token, .. } => .WorkspaceSymbols { id, result: [], token },
+        .Completion { id, token, .. } => .Completion { id, result: CompletionList { is_incomplete: false, items: [] }, token },
+        .References { id, token, .. } => .References { id, result: [], token },
+        .PrepareRename { id, token, .. } => .PrepareRename { id, result: .None, token },
+        .Rename { id, token, .. } => .Rename { id, result: .Refused { reason: "no" }, token },
     }
 }
 
@@ -169,6 +173,10 @@ priv fn RecordingHost.handle(mut host: RecordingHost, move action: LspAction) ->
             }
         },
         LspAction.WorkspaceSymbols { id, token, .. } => LspReply.WorkspaceSymbols { id, result: [], token },
+        LspAction.Completion { id, token, .. } => LspReply.Completion { id, result: CompletionList { is_incomplete: false, items: [] }, token },
+        LspAction.References { id, token, .. } => LspReply.References { id, result: [], token },
+        LspAction.PrepareRename { id, token, .. } => LspReply.PrepareRename { id, result: .None, token },
+        LspAction.Rename { id, token, .. } => LspReply.Rename { id, result: .Refused { reason: "no" }, token },
     }
 }
 

@@ -69,6 +69,8 @@ priv fn lsp_clear_index(mut be: LspBackend) {
     be.defs = []
     be.defs_by_path = Map.new()
     be.expr_targets = Map.new()
+    be.uses = []
+    be.types = LspTypeResolver {}
     be.snapshots = blood.lsp.SnapshotStore.new()
     be.open_base_text.clear()
     be.indexed_digests.clear()
@@ -1285,6 +1287,28 @@ priv fn lsp_backend_handle(
                 mut result, query, blood.lsp.WORKSPACE_SYMBOL_CAP,
             )
             .WorkspaceSymbols { id, result, token }
+        }
+        .Completion { id, doc, byte_offset, token } => {
+            lsp_ensure_roots(mut be)
+            lsp_rootless_focus_doc(mut be, doc.uri)
+            lsp_check_std_fresh(mut be)
+            lsp_ensure_std_decls(mut be)
+            .Completion { id, result: lsp_complete(be, doc, byte_offset), token }
+        }
+        .References { id, doc, byte_offset, include_declaration, token } => {
+            lsp_ensure_roots(mut be)
+            lsp_rootless_focus_doc(mut be, doc.uri)
+            .References { id, result: lsp_find_references(be, doc, byte_offset, include_declaration), token }
+        }
+        .PrepareRename { id, doc, byte_offset, token } => {
+            lsp_ensure_roots(mut be)
+            lsp_rootless_focus_doc(mut be, doc.uri)
+            .PrepareRename { id, result: lsp_prepare_rename(be, doc, byte_offset), token }
+        }
+        .Rename { id, doc, byte_offset, new_name, token } => {
+            lsp_ensure_roots(mut be)
+            lsp_rootless_focus_doc(mut be, doc.uri)
+            .Rename { id, result: lsp_rename_local(be, doc, byte_offset, new_name), token }
         }
     }
 }
