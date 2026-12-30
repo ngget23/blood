@@ -1003,10 +1003,14 @@ test "parse_value covers scalars, ObjStm source, and rejects Pool source and syn
     let arena = ObjArena.new()
     let src = "true false null 42 1.5 /A#20B"
     let lex = Lexer.new(0, src.len())
-    assert arena_get(arena, parse_value(src, "", .Main, mut lex, mut arena, 0)?) == .Bool(true)
-    assert arena_get(arena, parse_value(src, "", .Main, mut lex, mut arena, 0)?) == .Bool(false)
-    assert arena_get(arena, parse_value(src, "", .Main, mut lex, mut arena, 0)?) == .Null
-    assert arena_get(arena, parse_value(src, "", .Main, mut lex, mut arena, 0)?) == .Int(42)
+    let id_1 = parse_value(src, "", .Main, mut lex, mut arena, 0)?
+    assert arena_get(arena, id_1) == .Bool(true)
+    let id_2 = parse_value(src, "", .Main, mut lex, mut arena, 0)?
+    assert arena_get(arena, id_2) == .Bool(false)
+    let id_3 = parse_value(src, "", .Main, mut lex, mut arena, 0)?
+    assert arena_get(arena, id_3) == .Null
+    let id_4 = parse_value(src, "", .Main, mut lex, mut arena, 0)?
+    assert arena_get(arena, id_4) == .Int(42)
     let real_id = parse_value(src, "", .Main, mut lex, mut arena, 0)?
     assert arena_get(arena, real_id) is .Real
     let name_id = parse_value(src, "", .Main, mut lex, mut arena, 0)?

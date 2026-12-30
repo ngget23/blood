@@ -1,9 +1,64 @@
 namespace blood.check;
 
-/// The failures of call `n` itself among open handler `h`'s landings; every other landing (a
-/// failure of one of its arguments) is sent on from where it landed, as it was routed.
-pub fn failure_own_landings(env: Env, mut s: State, h: HandlerFrame, n: u32) -> Vec<HandlerArm> fails { blood.Unsupported } {
-    let edges: Vec<blood.cfg.BlockId> = []
+/// The stubs that failures of `value`'s own `@inline` closure literals leave by: a literal spliced
+/// into its call raises where it stands, not on the call's `Term.Fallible`, so its stubs are the
+/// only trace of which call its failures belong to. A literal of a nested call is that call's own.
+priv fn failure_callback_stubs(d: blood.Def, s: State, value: std.meta.Expr) -> Vec<blood.cfg.NonlocalStub> fails { blood.Unsupported } {
+    if value.id >= d.exprs.len() { fail missing(site(value), blood.Construct.Malformed) }
+    let out: Vec<blood.cfg.NonlocalStub> = []
+    let args: [std.meta.CallArg] = match d.exprs[value.id] {
+        .Call { args, .. } => args.view_of()
+        .CallClosure { args, .. } => args.view_of()
+        _ => return out
+    }
+    for body in s.bodies {
+        let .Inline { stubs, .. } = body.kind else { continue }
+        if stubs.len() == 0 || body.parent != s.cur { continue }
+        // A body's origin is the literal's own body expression (`call_closure_run_in`).
+        let own = for a in args {
+            if a.value.id < d.exprs.len() && d.exprs[a.value.id] is .Closure { closure } && closure.body.id == body.origin.to_u64() { break true }
+        } else { false }
+        if own { for st in stubs { out.push(st.clone()) } }
+    }
+    out
+}
+
+/// The failure row of call `n` written as `value`, with those its `@inline` closure literals raise:
+/// `@inline` is a hint, so they count as the call's own, as a lifted closure's do.
+pub fn failure_call_row(env: Env, s: State, value: std.meta.Expr, n: u32) -> Vec<blood.SlotPath> fails { blood.Unsupported } {
+    let row = failure_row(s, n)
+    for st in failure_callback_stubs(env.d, s, value)? {
+        let .Some(error) = st.error else { continue }
+        if !effect_contains(env, row, error, site(value))? { row.push(error.clone()) }
+    }
+    row
+}
+
+/// Raises on outward what `raised` holds that call `value` did not raise itself (its arguments'
+/// failures). An error only its `@inline` closure literals landed on `h` stays with the call.
+pub fn failure_raise_args(env: Env, mut s: State, h: HandlerFrame, value: std.meta.Expr, raised: Vec<blood.SlotPath>) fails { blood.Rejected, blood.Unsupported } {
+    let stubs = failure_callback_stubs(env.d, s, value)?
+    let own: Vec<blood.SlotPath> = []
+    let others: Vec<blood.SlotPath> = []
+    if stubs.len() != 0 {
+        for st in stubs { if st.error is .Some(error) { own.push(error.clone()) } }
+        for a in s.b.landings(h)? {
+            let from_stub = for st in stubs { if a.from is .Some(from) && from == st.to { break true } } else { false }
+            if !from_stub { others.push(a.error.clone()) }
+        }
+    }
+    let at = site(value)
+    for p in raised {
+        if effect_contains(env, own, p, at)? && !effect_contains(env, others, p, at)? { continue }
+        raise_path(env, mut s, p, at)?
+    }
+}
+
+/// The failures of call `n` itself (written as `value`) among open handler `h`'s landings, with
+/// those of its `@inline` closure literals; every other landing (a failure of one of its
+/// arguments) is sent on from where it landed, as it was routed.
+pub fn failure_own_landings(env: Env, mut s: State, h: HandlerFrame, value: std.meta.Expr, n: u32) -> Vec<HandlerArm> fails { blood.Unsupported } {
+    let edges: Vec<blood.cfg.BlockId> = [st.to for st in failure_callback_stubs(env.d, s, value)?]
     if s.vals[n.to_u64()].info is VInfo.Call { op, .. } {
         for blk in s.b.blocks {
             if blk.ops.len() != 0 && blk.ops[blk.ops.len() - 1] == op && blk.term is blood.cfg.Term.Fallible { failures, .. } {
@@ -164,10 +219,18 @@ priv fn propagate_result_error(env: Env, mut s: State, err_ty: blood.TyId, val_a
     err_path
 }
 
-/// `x?` where `x` is no failing call: an `Option`-shaped value returns its empty variant, and a
-/// `Result`-shaped one its error, from the enclosing function when it returns the same enum;
-/// otherwise `std.Result<T, E>` raises `E` into the enclosing failure frame (`fails { E }`, `try`,
-/// or `test` body) with no conversion, while other shapes still require returning the same enum.
+/// Whether `s.cur` is directly inside a catching `try` block. `try f(r?)` and `??` push `Observe`
+/// frames and stay transparent to an enclosing catching `try`; a closure is a body of its own, so
+/// an outer `try` never captures a `std.Result?` inside one.
+pub fn in_catching_try(s: State) -> bool {
+    for frame in s.tries { if frame.kind is .Catch { body } && body == s.cur { break true } } else { false }
+}
+
+/// `x?` where `x` is no failing call: inside a catching `try` block of the same body,
+/// `std.Result<T, E>` raises `E` into it. Otherwise an `Option`-shaped value returns its empty
+/// variant, and a `Result`-shaped one its error, from the enclosing function when it returns the
+/// same enum; else `std.Result<T, E>` raises `E` into the enclosing failure frame (`fails { E }` or
+/// `test` body) with no conversion, while other shapes still require returning the same enum.
 pub fn propagate_shaped(env: Env, mut s: State, r: Request, value: std.meta.Expr, n: u32) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
     let val_at = site(value)
@@ -191,7 +254,7 @@ pub fn propagate_shaped(env: Env, mut s: State, r: Request, value: std.meta.Expr
         .Some(ri) => sig_is_std_result(env.sigs.sig_view(ri))
     }
     let full_ty = parts[shape.full.to_u64()][0]
-    let raise_err: Option<blood.SlotPath> = if same {
+    let raise_err: Option<blood.SlotPath> = if same && !(is_std_result && in_catching_try(s)) {
         if shape.carries {
             let err_ty = parts[shape.empty.to_u64()][0]
             let home = failure_enum_parts(env, mut s, ret, Option.None, at)?
@@ -578,14 +641,19 @@ priv fn try_missing_qmark_recovered(d: blood.Def, body: std.meta.Expr, mut s: St
 pub struct FailureBody { body: u32, raised: Vec<blood.SlotPath> }
 
 pub fn failure_body(env: Env, mut s: State, req: Request) -> FailureBody fails { blood.Rejected, blood.Unsupported } {
-    failure_body_with_default(env, mut s, req, Option.None)?
+    failure_body_in(env, mut s, req, .Observe, .None)?
 }
 
 pub fn failure_body_with_default(env: Env, mut s: State, req: Request, hint: Option<blood.TyId>) -> FailureBody fails { blood.Rejected, blood.Unsupported } {
+    failure_body_in(env, mut s, req, .Observe, hint)?
+}
+
+/// `req` checked in a failure frame of its own, of kind `kind`.
+pub fn failure_body_in(env: Env, mut s: State, req: Request, kind: TryFrameKind, hint: Option<blood.TyId>) -> FailureBody fails { blood.Rejected, blood.Unsupported } {
     let depth = s.tries.len()
     let caught = s.caught.len()
     let recovered = s.recovered_diags.len()
-    s.tries.push(TryFrame { raised: [] })
+    s.tries.push(TryFrame { raised: [], kind })
     let n = try {
         if hint is .Some(want) {
             visit_expr(mut s, req.expr)?
@@ -768,8 +836,8 @@ priv fn failure_default_call(env: Env, mut s: State, r: Request, value: std.meta
     let _ = s.b.pop_handler()?
     let n = checked.body
     if pending_dot_at(s, n) is Option.Some { fail reject(site(value), blood.Code.DotCall, [blood.DiagArg.Word { text: "`??` on a dot call whose receiver's type is still open cannot know whether it fails or is empty: name the receiver's type" }]) }
-    let row = failure_row(s, n)
-    for p in checked.raised { raise_path(env, mut s, p, site(value))? }
+    let row = failure_call_row(env, s, value, n)?
+    failure_raise_args(env, mut s, h, value, checked.raised)?
     if row.len() == 0 {
         let lands = s.b.landings(h)?
         for a in lands { s.b.pass_on_landing(env.sigs, a)? }
@@ -780,7 +848,7 @@ priv fn failure_default_call(env: Env, mut s: State, r: Request, value: std.meta
         if !failure_type(env, mut s, error, site(value))? { fail reject(site(value), blood.Code.InvalidErrorType, [blood.DiagArg.Def { slot: error.clone() }]) }
     }
     let t = known_ty(mut s, n, site(value))?
-    let mine = failure_own_landings(env, mut s, h, n)?
+    let mine = failure_own_landings(env, mut s, h, value, n)?
     let open_check = r.ctx.elab is Mode.Check && Mode.closed(mut s, r.ctx.elab)? is .None
     let join = failure_default_target(env, mut s, r.ctx.elab, t, site(value))?
     let ends: Vec<VArmEnd> = [v_arm_end(mut s, n)]

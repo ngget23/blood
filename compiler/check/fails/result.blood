@@ -115,12 +115,14 @@ priv fn failure_try_operand(env: Env, mut s: State, r: Request, value: std.meta.
     if scope is TryScope.Call { req.ctx.mode = FailureMode.Propagate }
     let h = s.b.open_handler()
     // A frame of its own, so a dot call deferred inside it is refused rather than failing past it.
-    let body = failure_body(env, mut s, req)?
+    let kind: TryFrameKind = match scope { .Block => .Catch { body: s.cur }, .Call => .Observe }
+    let body = failure_body_in(env, mut s, req, kind, .None)?
     let _ = s.b.pop_handler()?
     let n = body.body
     let row = if scope is TryScope.Call {
-        for p in body.raised { raise_path(env, mut s, p, site(value))? }
-        failure_row(s, n)
+        let own = failure_call_row(env, s, value, n)?
+        failure_raise_args(env, mut s, h, value, body.raised)?
+        own
     } else {
         body.raised
     }
@@ -287,7 +289,7 @@ priv fn failure_result_wrap(
     let _ = unify_rel(env, s.b.g.types, TyPair { left: err_ty, right: err }, UnifyGoal { code: .TypeMismatch, rel: .Write, origin: .Slot { site: at } })?
     let _ = elab_expect(env, mut s, ok_node, ok_ty, .Write, .Slot { site: site(op.value) }, .TypeMismatch)?
     // Pass the unrefined `op.node` so `failure_own_landings` keeps `VInfo.Call.op`.
-    let mine = if op.scope is .Call { failure_own_landings(env, mut s, op.handler, op.node)? } else { s.b.landings(op.handler)? }
+    let mine = if op.scope is .Call { failure_own_landings(env, mut s, op.handler, op.value, op.node)? } else { s.b.landings(op.handler)? }
     let ok = v_make_vals(env, mut s, .Enum(0), [ok_node], [], t, origin)?
     let ends: Vec<VArmEnd> = [v_arm_end(mut s, ok)]
     for a in mine {
@@ -371,7 +373,7 @@ priv fn failure_result_option_finish(
         if error.forwarded { fail open_row_catch(at) }
         if !failure_type(env, mut s, error, at)? { fail reject(at, blood.Code.InvalidErrorType, [blood.DiagArg.Def { slot: error.clone() }]) }
     }
-    let mine = if op.scope is .Call { failure_own_landings(env, mut s, op.handler, op.node)? } else { s.b.landings(op.handler)? }
+    let mine = if op.scope is .Call { failure_own_landings(env, mut s, op.handler, op.value, op.node)? } else { s.b.landings(op.handler)? }
     let some = v_make_vals(env, mut s, .Enum(shape.full), [ok_node], [], t, origin)?
     let ends: Vec<VArmEnd> = [v_arm_end(mut s, some)]
     for a in mine {

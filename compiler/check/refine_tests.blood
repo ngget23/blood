@@ -2852,3 +2852,39 @@ fn entry() -> u64 {
     assert cache.view().key.types == types0
     assert s.b.epoch > epoch0
 }
+
+test "`==` and `<` on one refined type call its own Eq and Ord, and any other pair reads the base" {
+    let traits = """
+namespace std
+trait Eq { fn eq(a: Self, b: Self) -> bool }
+enum Ordering { Less, Equal, Greater }
+trait Ord { fn cmp(a: Self, b: Self) -> Ordering; fn unordered(a: Self) -> bool }
+"""
+    let source = """
+namespace probe
+type Key = u64 where self < 100
+type Plain = u64 where self < 100
+impl std.Eq for Key { fn eq(a: Self, b: Self) -> bool { a % 10 == b % 10 } }
+impl std.Ord for Key {
+    fn unordered(a: Self) -> bool { a % 10 == 9 }
+    fn cmp(a: Self, b: Self) -> std.Ordering {
+        if a % 10 < b % 10 { .Less } else if a % 10 > b % 10 { .Greater } else { .Equal }
+    }
+}
+fn entry() -> u64 {
+    let a: Key = 11
+    let b: Key = 21
+    let c: Key = 2
+    let nan: Key = 99
+    let x: Plain = 11
+    let y: Plain = 21
+    let small: u32 = 12
+    if !(a == b) || a != b { return 1 }
+    if !(a < c && c > a && b <= a && a >= b) { return 2 }
+    if nan < a || nan >= a { return 3 }
+    if !(x != y && x < y && a < 12u64 && a + 1 == 12 && 11 == a && a < small) { return 4 }
+    0
+}
+"""
+    assert check_k2_run([("traits.blood", traits)], source, "probe.entry", 200000)? == 0
+}

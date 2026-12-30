@@ -176,7 +176,7 @@ such as `Vec` or `Box`; wrapping the field in `Option` alone is not enough.
 `where` refines a type (`type Percent = u64 where self <= 100`) and traps at the
 constructor when broken. Over an integer base the checker proves the rule for a literal or a value
 guarded on its path (`if n <= 100 { .. }`); where it cannot, `type_mismatch` names the fix: `Percent(n)`
-traps, `Percent.check(n)` answers an `Option`.
+traps, `Percent.check(n)` answers an `Option`. `==`/`<` use its own `Eq`/`Ord`, else the base.
 `requires cond` and `ensures { r => cond }` (legacy `ensures |r| cond` still parses; `ensures {}` is rejected) are runtime entry/exit contracts on free functions
 (pure, total `bool` clauses; unsupported on trait/impl, service/layer, and intrinsic ops) — not a
 general static proof system. A failing `requires` traps with `RequiresViolation` blaming the caller
@@ -217,9 +217,9 @@ checker refuses them with `invalid_pattern_guard` (`references/errors.md:111`).
 
 ## Failures
 
-Declare the failures a function propagates in its `fails` row. Tests infer their failure rows. `?` passes a failure up, and on an
-`Option`- or `Result`-shaped value, returns `.None` or `.Err(e)` early when the enclosing function
-returns the same enum. `??` turns any failure or `.None` into a default.
+Declare the failures a function propagates in its `fails` row. Tests infer their failure rows. `?` passes a failure up. In a
+`try` block `Result<T, E>?` raises `e`; outside, `?` returns `.None` or `.Err(e)` early when the
+fn returns the same enum. `??` turns any failure or `.None` into a default.
 
 ```blood
 struct TooBig { n: u64 }

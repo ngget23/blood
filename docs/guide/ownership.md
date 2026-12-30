@@ -20,7 +20,7 @@ Write read param: `cannot_mutate_immutable_borrow`; move out: `moved_read_param`
 1. Call states access; direct arg-0 `mut` args evaluate first (`v.push(v.len())`), rest reserve (`call_aliases`, `aliased_call_arguments`).
 2. `move s` is gone until reassigned (`use_after_move`). A field can move out alone; refill it before using the whole struct.
 3. Loan ends at holder's last use.
-4. Live view blocks writes to its place; sibling fields writable (`live_view`).
+4. Live view blocks writes to it (`f(v, g(mut v))`); siblings writable (`live_view`).
 5. `mut` call conflicts only with places the callee changes.
 6. `rows[i].n = ..` writes in place; `let r = rows[i]` views (`live_view`).
 7. `mut` place empty between statements, full at exit (`mut_place_empty`).

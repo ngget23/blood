@@ -63,6 +63,18 @@
 //   The renamed `arrow.NullBuffer.from_buffer` and `arrow.NullView.from_slice`
 //   also target 4-argument `from_parts` (defaulted `null_count: Option<u64> =
 //   .None`), so 3-argument function-value references need adapters.
+// - A read argument, receiver, or slice base stays borrowed while later arguments
+//   of the same call run, so `f(v, g(mut v))` is now rejected with `live_view`
+//   (`f` used to see `v` after `g` changed it). Bind the later argument first
+//   (`let x = g(mut v); f(v, x)`), or pass `v.clone()` for the old value.
+// - `Result<T, E>?` inside a `try` block now raises `e` to that `try`, also in a
+//   function that returns a `Result` (it used to return `.Err(e)` past the `catch`).
+// - `==`, `<`, and `@derive(Eq, Ord, Hash)` on a refined type with its own `Eq`,
+//   `Ord`, or `Hash` impl now call that impl instead of comparing the base. Inside
+//   such an impl, read the base first (`let x: u64 = a`): `a == b` calls the impl
+//   again. Comparing two such constants in a `const` is `invalid_const_expression`.
+// - `??` and `try` on an `@inline` call now take a failure its closure argument
+//   raises, as on a plain call; it used to leave the enclosing function.
 
 Migration {
     schema_version: 1

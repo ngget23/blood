@@ -92,8 +92,18 @@ pub fn LoopKind.for_next(k: LoopKind) -> Option<u32> {
 
 pub fn LoopKind.refuses_break_value(k: LoopKind) -> bool { match k { LoopKind.For { with_else, .. } => !with_else, LoopKind.Loop => false } }
 
+/// Whether a `TryFrame` captures `std.Result?` written in its body or only observes raised errors.
+@derive(Copy, Eq)
+pub enum TryFrameKind {
+    /// Collects raised failures only (closures, `defer`, concurrent arms, `provide`, `??`, `try f()`).
+    Observe
+    /// A catching `try` block of body `body` (`State.cur`).
+    Catch { body: u32 }
+}
+
 pub struct TryFrame {
     pub raised: Vec<blood.SlotPath>
+    pub kind: TryFrameKind = .Observe
     priv raises: u64 = 0
     /// Single-shot withheld `?` `(want, ret_ty)` hint drained on first raise.
     priv on_fail_hint: Option<(blood.TyId, blood.TyId)> = .None

@@ -3328,7 +3328,7 @@ pub fn get_bound<U, C: Get<U>>(c: C, f: () -> () fails E) -> U fails E { let _ =
         "pub fn h() -> u64 fails { Boom } { run_forward({ => Option.Some(3u64) }) ?? fail Boom {} }",
         "pub fn h() -> Option<u64> { wrap_forward({ => Option.Some(3u64) }) ?? .None }",
         "pub fn h() -> u64 { inline_forward({ => Option.Some(3u64) }) ?? 7 }",
-        "pub fn h(b: bool) -> u64 fails { Boom } { inline_forward({ => if b { fail Boom {} }; Option.Some(3u64) }) ?? 7 }",
+        "pub fn h(b: bool) -> u64 { inline_forward({ => if b { fail Boom {} }; 3u64 }) ?? 7 }",
         "pub fn h(c: view Cell) -> u64 fails { Boom } { c.with({ (mut s: u64) -> Option<u64> => .Some(s) }) ?? fail Boom {} }",
         "pub fn h(b: bool) -> u64 { run_forward({ => if b { fail Boom {} }; 3u64 }) ?? 7 }",
         "pub fn h(b: bool) -> u64 { run_forward({ => if b { fail Boom {} }; 3 }) ?? 7 }",
@@ -3359,8 +3359,11 @@ pub fn get_bound<U, C: Get<U>>(c: C, f: () -> () fails E) -> U fails E { let _ =
     assert ct_expect_code(open_row, "t.h", "src/main.blood", "unhandled_failure")?
     let open_row_wrapped = "${header}pub fn h(cb: () -> () fails E) -> u64 fails E { wrap_forward({ => cb()?; fail Boom {} }) ?? 7 }\n"
     assert ct_expect_code(open_row_wrapped, "t.h", "src/main.blood", "unhandled_failure")?
-    let failing_option = "${header}pub fn h(b: bool) -> u64 { run_forward({ => if b { fail Boom {} }; Option.Some(3u64) }) ?? 7 }\n"
-    assert ct_expect_code(failing_option, "t.h", "src/main.blood", "type_mismatch")?
+    // `@inline` is a hint: `??` takes the callback's failure either way, so the `Option` stays.
+    for callee in ["run_forward", "inline_forward"] {
+        let failing_option = "${header}pub fn h(b: bool) -> u64 fails { Boom } { $callee({ => if b { fail Boom {} }; Option.Some(3u64) }) ?? 7 }\n"
+        assert ct_expect_code(failing_option, "t.h", "src/main.blood", "type_mismatch")?
+    }
 }
 
 test "a `??` on a value that cannot fail or be missing says to drop it" {

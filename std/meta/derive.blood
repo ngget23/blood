@@ -154,6 +154,13 @@ priv fn check_eq_sig(s: std.meta.Schema) -> std.meta.FnSig fails { std.meta.Refu
     sig
 }
 
+/// The `Self` a derived call names for a field: its own type when a refined field has an impl of
+/// the derived trait, so derived `Eq`, `Ord` and `Hash` agree with the operators, else its base.
+priv fn field_impl_self(s: std.meta.Schema, mask: buf<u8>, f: std.meta.Field) -> Option<std.meta.Ty> {
+    if f.refined is .Some && ty_has_impl_in(s, mask, f.ty) { return .Some(f.ty) }
+    std.meta.field_self(f)
+}
+
 priv fn eq_fields(
     mut b: std.meta.Builder,
     s: std.meta.Schema,
@@ -173,7 +180,7 @@ priv fn eq_fields(
             let le: std.meta.Expr = std.meta.read_op(mut b, l)
             let re: std.meta.Expr = std.meta.read_op(mut b, r)
             parts.push(
-                call_two_typed(mut b, s.trait_def, sig, std.meta.field_self(f), le, re),
+                call_two_typed(mut b, s.trait_def, sig, field_impl_self(s, mask, f), le, re),
             )
         }
     }
@@ -509,7 +516,7 @@ priv fn ord_fields(
             let le: std.meta.Expr = std.meta.read_op(mut b, left[i])
             let re: std.meta.Expr = std.meta.read_op(mut b, right[i])
             parts.push(
-                call_two_typed(mut b, s.trait_def, sig, std.meta.field_self(f), le, re),
+                call_two_typed(mut b, s.trait_def, sig, field_impl_self(s, mask, f), le, re),
             )
         }
     }
@@ -549,10 +556,10 @@ priv fn compare_enum(
     }
 }
 
-/// A refined field calls the base impl explicitly. Preserve the trait's argument convention.
-priv fn unary_field_call(mut b: std.meta.Builder, tr: std.meta.Def, member: str, field: std.meta.Field, arg: std.meta.CallArg) -> std.meta.Expr {
+/// A refined field names its `Self` explicitly (`field_impl_self`). Preserve the trait's argument convention.
+priv fn unary_field_call(mut b: std.meta.Builder, tr: std.meta.Def, member: str, self_ty: Option<std.meta.Ty>, arg: std.meta.CallArg) -> std.meta.Expr {
     let args: Vec<std.meta.CallArg> = [arg]
-    match std.meta.field_self(field) {
+    match self_ty {
         .Some(base) => quote { $tr.$(member)::<$(base)>(..$args) },
         .None => quote { $tr.$member(..$args) },
     }
@@ -581,7 +588,7 @@ priv fn unordered_fields(
             let call = if is_arr {
                 ord_unordered_array_expr(mut b, s, mask, member, f.ty, value, 0)
             } else {
-                unary_field_call(mut b, s.trait_def, member, f, std.meta.read_arg(value))
+                unary_field_call(mut b, s.trait_def, member, field_impl_self(s, mask, f), std.meta.read_arg(value))
             }
             parts.push(call)
         }
@@ -700,7 +707,7 @@ priv fn hash_fields(
                 mixes.push(hash_array_expr(mut b, s, mask, sig, f.ty, value, 0))
             } else {
                 let arg = std.meta.CallArg { convention: p0.convention, value }
-                mixes.push(unary_field_call(mut b, s.trait_def, sig.name, f, arg))
+                mixes.push(unary_field_call(mut b, s.trait_def, sig.name, field_impl_self(s, mask, f), arg))
             }
         }
     }

@@ -46,8 +46,8 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 ```
 
 - `fail .NotFound`, `fail .Bad { code: 42 }`, `fail .Bad(42)` infer the type from the unique `fails` variant.
-- `?` propagates: on `Result<T, E>`, returns `.Err(e)` in a `Result`-returning fn (same `E`), else
-  raises `e` (`fails { E }`, `try`, or test; `E` an error type, not `str`). On `Option`, returns
+- `?` propagates: on `Result<T, E>` in a `try` block, raises `e` (not `str`); outside, returns
+  `.Err(e)` in a `Result`-returning fn (same `E`), else raises `e`. On `Option`, returns
   `.None` (only in an `Option`-returning fn). `??` defaults a failure/`.None` (right-assoc).
   `try f()` or `try { .. }` without `catch` turns one error type into `Result<T, E>`.
 - `try { .. } catch { .. }`: name an enum error's variant; `|` joins patterns across error types;

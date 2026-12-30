@@ -22,6 +22,27 @@ pub enum GenList<T> { Nil, Cons { head: T, tail: GenList<T> } }
 @derive(std.Eq, Copy)
 pub struct Tagged<P, T> { value: T }
 
+/// Compares by last digit, so its own impls and its base's disagree.
+priv type LastDigit = u64 where self < 100
+impl std.Eq for LastDigit { fn eq(a: Self, b: Self) -> bool { a % 10 == b % 10 } }
+impl std.Hash for LastDigit { fn hash(k: Self) -> u64 { let n: u64 = k; std.Hash.hash(n % 10) } }
+impl std.Ord for LastDigit {
+    fn cmp(a: Self, b: Self) -> Ordering { (a % 10).cmp(b % 10) }
+    fn unordered(a: Self) -> bool { a % 10 == 9 }
+}
+
+@derive(std.Eq, std.Ord, std.Hash, Copy)
+priv struct DigitBox { priv key: LastDigit }
+
+test "derived Eq, Ord and Hash use a refined field's own impls" {
+    let a = DigitBox { key: 11 }
+    let b = DigitBox { key: 21 }
+    assert a == b
+    assert std.Hash.hash(a) == std.Hash.hash(b)
+    assert a < DigitBox { key: 2 }
+    assert std.Ord.unordered(DigitBox { key: 99 })
+}
+
 priv fn shown<T: std.Show>(x: T) -> str {
     let s: str = ""
     std.Show.show(x, mut s)

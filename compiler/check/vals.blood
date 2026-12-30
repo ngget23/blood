@@ -421,6 +421,21 @@ pub fn v_settle_indexes(env: Env, mut s: State, n: u32) fails { blood.Unsupporte
     for at in v_lazy_walk(s, n, mut roots) { if !(s.vals[at.to_u64()].shape is VShape.Temp | VShape.Dead) { let _ = v_value(env, mut s, at)? } }
 }
 
+/// The `.clone()` that indexed base `n` reads through, if any: copied only when the element is read,
+/// so an index that writes what it copies must find it already formed (`agg_index`).
+pub fn v_copied_base(s: State, n: u32) -> Option<u32> {
+    loop (cur: u32 = n, steps: u64 = 0) {
+        if steps >= s.vals.len() { break .None }
+        match s.vals[cur.to_u64()].shape {
+            .Project { base, .. } => continue(base, steps + 1)
+            .Get { buffer, .. } => continue(buffer, steps + 1)
+            .Use { copy: true, .. } => break .Some(cur)
+            .Use { place, .. } => continue(place, steps + 1)
+            _ => break .None
+        }
+    }
+}
+
 /// Whether expression `e` runs no code that can write a local, dispatch an operator trait
 /// (`Eq`/`Ord`), or trap: literals, names, and fields and tuples over them. `Unary`, `Binary`,
 /// and `Index` return `false` because operand types are not yet checked here and indexing may

@@ -487,14 +487,19 @@ pub fn agg_variant_def(env: Env, mut s: State, r: Request, d: std.meta.Def, name
 
 pub fn agg_index(env: Env, mut s: State, r: Request, base: std.meta.Expr, index: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
+    let m = v_mark(s)
     let read = expr(env, mut s, child(r, base, Option.None))?
     let b = view_operand(mut s, read, base)
     // The row the base names is picked before an index that runs code can move its own index.
-    if !v_expr_quiet(env, index) { v_settle_indexes(env, mut s, b)? }
+    let runs = !v_expr_quiet(env, index)
+    if runs { v_settle_indexes(env, mut s, b)? }
+    // A clone the base reads through is formed here too when the index writes what it copies.
+    let copied: Option<CArg> = if runs && v_copied_base(s, b) is .Some(c) { .Some(v_operand(mut s, m, c)?) } else { .None }
+    let after = v_mark(s)
     let base_ty = known_ty(mut s, b, site(base))?
     let container = s.b.g.types.nodes[blood.Ordinal.index(base_ty)]
     let buffer = container is blood.TyNode.Buf
-    if container is blood.TyNode.Named {
+    let out = if container is blood.TyNode.Named {
         generic_index_read(env, mut s, r, b, index)?
     } else {
         let elem: blood.TyId = match container {
@@ -507,6 +512,8 @@ pub fn agg_index(env: Env, mut s: State, r: Request, base: std.meta.Expr, index:
         if buffer { vec_get_items(mut s, VecItems { buffer: b, elem }, i, r.expr)? }
         else { agg_project(mut s, b, VStep.Index { at: i, ty: elem }, elem, r.expr) }
     }
+    if copied is .Some(c) { v_settle_args(env, mut s, [c, v_carg_at(after, out, blood.Binder.View)])? }
+    out
 }
 
 pub fn agg_tuple(env: Env, mut s: State, r: Request, items: Vec<std.meta.Expr>) -> u32 fails { blood.Rejected, blood.Unsupported } {
