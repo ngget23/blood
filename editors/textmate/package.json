@@ -1,8 +1,8 @@
 {
   "name": "blood",
   "displayName": "Blood",
-  "description": "Blood language support: syntax highlighting via TextMate",
-  "version": "0.1.0",
+  "description": "Blood language support: highlighting, errors as you type, completion, hover, go to definition, references, rename and symbols",
+  "version": "0.2.0",
   "publisher": "anomalyco",
   "license": "MIT",
   "homepage": "https://github.com/anomalyco/blood#readme",
@@ -18,14 +18,27 @@
     "blood",
     "blood-lang",
     "syntax-highlighting",
-    "grammar"
+    "grammar",
+    "language-server"
   ],
   "engines": {
-    "vscode": "^1.70.0"
+    "vscode": "^1.91.0"
   },
   "categories": [
     "Programming Languages"
   ],
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "The language server starts only in a trusted workspace. Highlighting always works.",
+      "restrictedConfigurations": ["blood.server.path"]
+    },
+    "virtualWorkspaces": {
+      "supported": "limited",
+      "description": "The language server needs files on disk. Highlighting always works."
+    }
+  },
   "contributes": {
     "languages": [
       {
@@ -46,6 +59,43 @@
       {
         "language": "blood"
       }
-    ]
+    ],
+    "commands": [
+      {
+        "command": "blood.restartServer",
+        "category": "Blood",
+        "title": "Restart Language Server"
+      },
+      {
+        "command": "blood.showServerOutput",
+        "category": "Blood",
+        "title": "Show Language Server Output"
+      }
+    ],
+    "configuration": {
+      "title": "Blood",
+      "properties": {
+        "blood.server.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Start the language server, `blood lsp`."
+        },
+        "blood.server.path": {
+          "type": "string",
+          "default": "blood",
+          "scope": "machine-overridable",
+          "markdownDescription": "The `blood` program to start: a name on your `PATH`, or an absolute path (`~/` works). The default also looks in `~/.blood/bin`."
+        },
+        "blood.trace.server": {
+          "type": "string",
+          "enum": ["off", "messages", "verbose"],
+          "default": "off",
+          "description": "Write the messages between the editor and the language server to the Blood output."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "12.0.0"
   }
 }
