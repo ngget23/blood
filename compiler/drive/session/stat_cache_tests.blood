@@ -93,7 +93,7 @@ priv fn sv_capture_error(res: Result<CapturedFile, blood.ingest.LocatedFault>) -
             blood.DiagArg.Word { text } => text.clone(),
             _ => ""
         },
-        Result.Ok((_, _, _)) => ""
+        Result.Ok(_) => ""
     }
 }
 

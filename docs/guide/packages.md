@@ -43,6 +43,12 @@ Workspace { members: ["app", "pkg/*"] }
 
 Put tests in a sibling `foo_tests.blood` (`*_spec.blood`, `tests.blood` and inline `test` also work). Without `batches`, test files get their own batch (skipped by builds). With it, add `Batch { name: "tests", marks: [.Test, .Leaf], include: [...], exclude: [...] }` (first match wins; paths from workspace or package root; `*` crosses subfolders).
 
+## Files inside the program
+
+`const NOTE: str = std.embed.text("note.md")` and `const ICON: Vec<u8> = std.embed.bytes("icon.png")` put a file in the program when it builds. Changing the file rebuilds what uses it.
+
+Pass one string literal, relative to the folder of `package.blood`, without `..`. It must be a regular file of that package (no links, nothing under `.git`): UTF-8 up to 4 MiB for `text`, 1,000,000 bytes for `bytes`. Keep `bytes` in a `const`; elsewhere each call copies. Anything else is an `embed_file` error.
+
 ## `blood pkg`
 
 ```sh

@@ -115,10 +115,11 @@ pub fn file_digest(text: str) -> blood.Hash {
 /// that embeds nothing keeps [[file_digest]].
 pub fn embedding_digest(text: str, embeds: [blood.EmbedFile]) -> blood.Hash {
     if embeds.len() == 0 { return file_digest(text) }
-    let bytes: Vec<u8> = []
+    // No UTF-8 text holds the byte 255, so these bytes are never those of a plain source.
+    let bytes: Vec<u8> = [255]
     bind.Pack.pack(file_digest(text), mut bytes.items)
     for file in embeds { bind.Pack.pack(file, mut bytes.items) }
-    blood.digest("blood.ingest.embedding-source.v1", bytes.view_of())
+    blood.digest(SOURCE_DIGEST_DOMAIN, bytes.view_of())
 }
 
 /// The slot of the package holding `path`: `k + 1` for the entry of `pkgs` with the longest

@@ -1,7 +1,7 @@
 namespace blood.resolve
 
 priv fn embed_test_file(path: str, bytes: [u8]) -> blood.EmbedFile {
-    blood.EmbedFile { path: path.clone(), content: .Bytes { bytes: bytes.to_owned() } }
+    blood.EmbedFile { path: path.clone(), content: .Bytes { bytes: bytes.to_vec() } }
 }
 
 /// `body` resolved as a whole function body in a unit whose driver read `files`.
@@ -88,7 +88,7 @@ test "embed calls become literals and refuse bad files at the call" {
         ("std.embed.bytes(\"link\")", "`link` is a symbolic link"),
         ("std.embed.text(\"absent\")", "`absent` was not read"),
         ("std.embed.text(f())", "takes one string literal"),
-        ("std.embed.text(\"a\${1}\")", "takes one string literal"),
+        ("std.embed.text(\"a$${1}\")", "takes one string literal"),
         ("std.embed.bytes(\"a.txt\", \"b\")", "takes one string literal"),
         ("std.embed.text()", "takes one string literal"),
     ]

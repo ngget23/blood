@@ -4398,3 +4398,18 @@ test "faulted WhenClean keeps projections, restage tables, move conflicts, and s
     assert sy_cand.faults.len() == 2
     assert sy_cand.faults.any({ f => f.path == "src/a.blood" && f.diags.any({ d => d.code is blood.Code.DeriveAttr }) })
 }
+
+test "sv3_decl_digest follows the files a declaration's source embeds" {
+    let text = "fn note() -> str { std.embed.text(\"n.txt\") }"
+    let span = blood.TextSpan { lo: 0, hi: text.len.to_u32() }
+    let one = blood.EmbedFile { path: "n.txt", content: .Bytes { bytes: std.bytes.of_str("one") } }
+    let two = blood.EmbedFile { path: "n.txt", content: .Bytes { bytes: std.bytes.of_str("two") } }
+    let gone = blood.EmbedFile { path: "n.txt", content: .Refused { why: "does not exist" } }
+    let plain = sv3_decl_digest("a.blood", text, span)
+    let with_one = sv3_decl_digest("a.blood", text, span, [one.clone()])
+    assert plain == file_digest("a.blood\n$text")
+    assert with_one == sv3_decl_digest("a.blood", text, span, [one.clone()])
+    assert with_one != plain && with_one != sv3_decl_digest("a.blood", text, span, [two])
+    assert with_one != sv3_decl_digest("a.blood", text, span, [gone])
+    assert with_one != sv3_decl_digest("b.blood", text, span, [one])
+}

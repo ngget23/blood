@@ -6,7 +6,7 @@ namespace blood.drive
 
 /// Directory names no embedded path may pass through: they sit inside a checkout without being
 /// part of its package, and `.git/config` can hold credentials.
-priv const EMBED_PRIVATE_DIRS: [str; 6] = [".git", ".hg", ".svn", ".bzr", ".jj", ".blood"]
+priv const EMBED_PRIVATE_DIRS: Vec<str> = [".git", ".hg", ".svn", ".bzr", ".jj", ".blood"]
 
 /// Why `path` names nothing a package could hold, as words that follow the path.
 priv fn embed_path_fault(path: str) -> Option<str> {

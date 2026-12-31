@@ -415,10 +415,12 @@ priv fn sv3_frozen_targets_touched(
     false
 }
 
-priv fn sv3_decl_digest(file: str, text: str, span: blood.TextSpan) -> blood.Hash {
+/// `embeds` are the files the whole source embeds: a declaration's text does not show that one changed.
+priv fn sv3_decl_digest(file: str, text: str, span: blood.TextSpan, embeds: [blood.EmbedFile] = []) -> blood.Hash {
     let lo = span.lo.to_u64()
     let hi = span.hi.to_u64()
     if lo >= hi || hi > text.len { return blood.zero_hash() }
+    if embeds.len() != 0 { return embedding_digest("$file\n${text[lo..hi]}", embeds) }
     // Streams `source_digest(file + "\n" + text[lo..hi])` without building the joined copy.
     let path: [u8] = file
     let nl: [u8] = "\n"
@@ -559,7 +561,7 @@ priv fn sv3_leaf_digest_rows(
             let is_expand = sv3_decl_is_trait(cached_surfs, i, unit.text, d)
                 || (has_tracked && sv3_key_digest_tracked_into(ix, names, d.key, mut scratch))
             if !is_expand && ix.entries.get_view(d.key) is .None { continue }
-            let h = sv3_decl_digest(file, unit.text, d.span)
+            let h = sv3_decl_digest(file, unit.text, d.span, unit.embeds)
             if h == blood.zero_hash() { continue }
             out.push(Sv3LeafDigest { file: i, decl: j, is_expand, digest: h })
         }
@@ -680,7 +682,7 @@ priv fn sv3_key_unchanged(
     let .Some((i, j)) = staged_decls.get_cloned(key) else { return false }
     if UnitOrigin.path(infos[i].origin) != owner { return false }
     let DeltaOp.Upsert { unit } = delta.ops[op_order[i]] else { return false }
-    sv3_decl_digest(owner, unit.text, infos[i].decls[j].span) == old_h
+    sv3_decl_digest(owner, unit.text, infos[i].decls[j].span, unit.embeds) == old_h
 }
 
 priv fn sv3_record_changed_key(k: BindKey, mut changed_pub: Set<str>, mut changed_priv: Map<str, Vec<str>>) {

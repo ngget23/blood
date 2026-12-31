@@ -18,7 +18,7 @@ test "embedded files are read below their own package and nowhere else" {
         let out = checkout_test_scratch("b2-embed-out")?
         defer { std.os.remove_all(root) ?? (); std.os.remove_all(out) ?? () }
         let d = blood.drive_core.system_disk()
-        for dir in ["src", "data", ".git", "lib", "lib/src", "lib/data"] { std.os.mkdir_all("$root/$dir", 493)? }
+        for dir in ["src", "data", ".git", "lib", "lib/src", "lib/data"] { std.os.mkdir_all("$root/$dir")? }
         checkout_test_put(mut d, "$out/secret.txt", "SECRET")?
         checkout_test_put(mut d, "$root/package.blood", "Package { name: \"app\" }\n")?
         checkout_test_put(mut d, "$root/top.txt", "top")?
@@ -97,7 +97,7 @@ priv fn embed_test_workspace(root: str) needs { std.sys.Fs } {
     b2b_put(root, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
     b2b_put(root, "std/embed.blood", "namespace std\nservice std.embed.DirectCallOnly { fn text(path: str) -> u64 }\npub fn std.embed.text(path: str) -> u64 needs { std.embed.DirectCallOnly } { std.embed.DirectCallOnly.text(path) }\n")
     b2b_put(root, "note.txt", "one")
-    b2b_put(root, "main.blood", "namespace app\npub const NOTE: str = std.embed.text(\"note.txt\")\npub fn size() -> u64 { NOTE.len }\n")
+    b2b_put(root, "main.blood", "namespace app\npub fn note() -> str { std.embed.text(\"note.txt\") }\n")
     b2b_put(root, "other.blood", "namespace app\npub fn other() -> u64 { 7 }\n")
 }
 
@@ -133,6 +133,10 @@ test "blood check refuses std.embed used as a value or built by hand" {
         embed_test_workspace(root)
         b2b_put(root, "main.blood", "namespace app\nfn pick(f: fn(str) -> u64) -> u64 { f(\"note.txt\") }\npub fn size() -> u64 { pick(std.embed.text) }\n")
         let said = b2b_check(root, db, id)
-        assert said.code != 0 && said.text.contains("std.embed.DirectCallOnly")
+        assert said.code != 0 && said.text.contains("second_class_closure") && said.text.contains("cannot pass named `fn` `text`")
+        // A parameter that takes the need moves the refusal to the caller, which cannot meet it.
+        b2b_put(root, "main.blood", "namespace app\nfn pick(f: fn(str) -> u64 needs { std.embed.DirectCallOnly }) -> u64 needs { std.embed.DirectCallOnly } { f(\"note.txt\") }\npub fn size() -> u64 { pick(std.embed.text) }\n")
+        let unmet = b2b_check(root, db, id)
+        assert unmet.code != 0 && unmet.text.contains("std.embed.DirectCallOnly")
     }
 }

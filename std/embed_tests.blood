@@ -22,3 +22,13 @@ test "std.embed.decode returns the packed bytes at every length" {
     // A length past the packed bytes returns what there is.
     assert std.embed.decode("", 9).len() == 0
 }
+
+priv const PACKED_LIMIT: str = std.text.repeat("abcdefgh", 142_858);
+/// `std.embed.bytes` promises 1,000,000 bytes, and a `const` has a memory limit that a slower
+/// decoder goes past, so this must keep building.
+priv const EMBED_LIMIT: Vec<u8> = std.embed.decode(PACKED_LIMIT, 1_000_000);
+
+test "the largest file std.embed.bytes takes fits a const" {
+    assert EMBED_LIMIT.len() == 1_000_000;
+    assert std.bytes.eq(EMBED_LIMIT[0..7], EMBED_LIMIT[999_992..999_999])
+}
